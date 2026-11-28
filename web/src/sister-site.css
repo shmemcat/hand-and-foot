@@ -135,7 +135,8 @@ a {
 .nav-user > svg,
 .site-nav .icon-button,
 .volume-toggle,
-.cards-hub-link {
+.cards-hub-link,
+.artist-signature-link {
   transition: color 0.15s ease;
 }
 /* SVG parts and inherited labels follow the control without another fade. */
@@ -145,7 +146,8 @@ a {
 .nav-user > svg *,
 .site-nav .icon-button *,
 .volume-toggle *,
-.cards-hub-link * {
+.cards-hub-link *,
+.artist-signature-link * {
   transition: none;
 }
 .brand:is(:hover, :focus-visible),
@@ -570,6 +572,29 @@ a {
 }
 .cards-hub-link:is(:hover, :focus-visible) {
   color: var(--primary-hover);
+}
+.artist-signature-link {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  color: var(--primary);
+  border-radius: 8px;
+}
+.artist-signature-link svg {
+  height: 34px;
+  width: auto;
+  display: block;
+}
+.artist-signature-link:is(:hover, :focus-visible) {
+  color: var(--primary-hover);
+}
+.artist-signature-link:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
 }
 .button,
 .segmented > button,

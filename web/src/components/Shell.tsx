@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { useSound } from "../context/SoundContext";
-import { Book, Icon } from "./Icons";
+import { ArtistSignature, Book, Icon } from "./Icons";
 import { cardsHome } from "../lib/links";
 import { useAuth } from "../context/AuthContext";
 import { ProfileIcon } from "./ProfileIcon";
@@ -181,6 +181,16 @@ export function Shell({ children }: { children: React.ReactNode }) {
           <Icon name="cards" />
         </a>
       )}
+      <a
+        className="artist-signature-link"
+        href="https://github.com/shmemcat"
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label="shmemcat on GitHub"
+        title="shmemcat on GitHub"
+      >
+        <ArtistSignature />
+      </a>
     </div>
   );
 }
