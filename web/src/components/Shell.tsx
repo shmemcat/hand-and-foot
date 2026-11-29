@@ -181,16 +181,18 @@ export function Shell({ children }: { children: React.ReactNode }) {
           <Icon name="cards" />
         </a>
       )}
-      <a
-        className="artist-signature-link"
-        href="https://github.com/shmemcat"
-        target="_blank"
-        rel="noopener noreferrer"
-        aria-label="shmemcat on GitHub"
-        title="shmemcat on GitHub"
-      >
-        <ArtistSignature />
-      </a>
+      {!isTable && (
+        <a
+          className="artist-signature-link"
+          href="https://github.com/shmemcat"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label="shmemcat on GitHub"
+          title="shmemcat on GitHub"
+        >
+          <ArtistSignature />
+        </a>
+      )}
     </div>
   );
 }

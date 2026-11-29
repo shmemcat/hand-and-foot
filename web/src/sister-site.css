@@ -1290,6 +1290,9 @@ a {
   .site-frame.site-home {
     padding-bottom: 120px;
   }
+  .artist-signature-link {
+    display: none;
+  }
   .site-nav .brand > span {
     display: none;
   }
