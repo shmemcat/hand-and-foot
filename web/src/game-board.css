@@ -550,6 +550,9 @@
 .draw-card-flight[data-to-divider="true"] {
   animation-name: draw-card-flight, table-card-away;
 }
+.draw-card-flight[data-tucked] {
+  animation-name: draw-card-flight, draw-card-tuck;
+}
 .meld-flight-layer[data-to-divider="true"] {
   bottom: auto;
   height: var(--meld-divider);
@@ -585,6 +588,15 @@
   100% {
     transform: translate(var(--draw-x), var(--draw-y))
       scale(var(--draw-scale-x), var(--draw-scale-y));
+  }
+}
+@keyframes draw-card-tuck {
+  0%,
+  62% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
   }
 }
 @keyframes draw-card-flip {

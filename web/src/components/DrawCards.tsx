@@ -15,6 +15,19 @@ import {
 } from "../hooks/useDrawMotion";
 import type { Card as Face } from "../types";
 
+function handStripBounds(strip: HTMLElement | null) {
+  if (!strip) return null;
+  const bounds = strip.getBoundingClientRect();
+  const scale = strip.offsetWidth ? bounds.width / strip.offsetWidth : 1;
+  const contentLeft = bounds.left + strip.clientLeft * scale;
+  const left = Math.max(0, contentLeft);
+  const right = Math.min(
+    window.innerWidth,
+    contentLeft + strip.clientWidth * scale,
+  );
+  return right > left ? { left, right, scale } : null;
+}
+
 export function DrawCards({
   request,
   cards,
@@ -30,13 +43,28 @@ export function DrawCards({
 }) {
   const layer = useRef<HTMLDivElement>(null);
   const [origin, setOrigin] = useState({ left: 0, top: 0 });
+  const [clip, setClip] = useState<{ left: number; right: number } | null>(
+    null,
+  );
   const [targets, setTargets] = useState<
-    { x: number; y: number; sx: number; sy: number }[]
+    {
+      x: number;
+      y: number;
+      sx: number;
+      sy: number;
+      tucked?: "left" | "right";
+    }[]
   >([]);
   const ids = cards.map((card) => card.id).join(",");
   const travel = DRAW_FLIGHT_MS;
   const flip = DRAW_FLIP_MS;
   const revealed = useRef<number | null>(null);
+  const plannedScroll = useRef<{
+    key: number;
+    start: number;
+    target: number;
+    last: number;
+  } | null>(null);
   useLayoutEffect(() => {
     if (
       toDivider ||
@@ -46,7 +74,8 @@ export function DrawCards({
     )
       return;
     const strip = board.current?.querySelector<HTMLElement>(".hand-scroll");
-    if (!strip) return;
+    const stripBounds = handStripBounds(strip ?? null);
+    if (!strip || !stripBounds) return;
     const slots = [
       ...strip.querySelectorAll<HTMLElement>(".hand-card[data-card-id]"),
     ];
@@ -56,32 +85,40 @@ export function DrawCards({
       .map((slot) => slot.getBoundingClientRect());
     if (incoming.length !== cards.length) return;
     revealed.current = request.key;
-    const bounds = strip.getBoundingClientRect();
-    const scale = strip.offsetWidth ? bounds.width / strip.offsetWidth : 1;
-    const contentLeft = bounds.left + strip.clientLeft * scale;
-    const left = Math.max(0, contentLeft);
-    const right = Math.min(
-      window.innerWidth,
-      contentLeft + strip.clientWidth * scale,
-    );
-    if (
-      right <= left ||
-      incoming.some((rect) => rect.right > left && rect.left < right)
-    )
-      return;
-    // Even a partly visible draw keeps the current view. Reveal the whole group
-    // with breathing room if it fits; otherwise give the higher card priority.
+    plannedScroll.current = null;
+    const { left, right, scale } = stripBounds;
     const higher = incoming[0];
     const inset = 16 * scale;
     const groupLeft = Math.min(...incoming.map((rect) => rect.left));
     const groupRight = Math.max(...incoming.map((rect) => rect.right));
     const fits = groupRight - groupLeft <= right - left - 2 * inset;
+    const allFullyVisible = incoming.every(
+      (rect) => rect.left >= left && rect.right <= right,
+    );
+    const anyVisible = incoming.some(
+      (rect) => rect.right > left && rect.left < right,
+    );
+    // Reveal the full drawn group whenever it fits and any card is clipped or
+    // off-screen; if the group is too wide to fit together, keep a visible
+    // view or otherwise favor the higher card.
+    if (fits ? allFullyVisible : anyVisible) return;
     const start = fits ? groupLeft : higher.left;
     const end = fits ? groupRight : higher.right;
-    const shift =
-      start < left + inset ? start - left - inset : end - right + inset;
+    const shift = start < left ? start - left - inset : end - right + inset;
+    const nextScroll = strip.scrollLeft + shift / scale;
+    const maxScroll = Math.max(0, strip.scrollWidth - strip.clientWidth);
+    const predictedTarget =
+      strip.scrollWidth > strip.clientWidth
+        ? Math.max(0, Math.min(maxScroll, nextScroll))
+        : nextScroll;
+    plannedScroll.current = {
+      key: request.key,
+      start: strip.scrollLeft,
+      target: predictedTarget,
+      last: strip.scrollLeft,
+    };
     strip.scrollTo({
-      left: strip.scrollLeft + shift / scale,
+      left: nextScroll,
       behavior: "smooth",
     });
   }, [request.key, ids, board, toDivider, toHandDrawer]);
@@ -118,6 +155,7 @@ export function DrawCards({
       const bounds = layer.current?.getBoundingClientRect();
       setOrigin({ left: bounds?.left ?? 0, top: bounds?.top ?? 0 });
       if (toHandDrawer) {
+        setClip(null);
         const drawer = board.current
           ?.querySelector(".hand-drawer-toggle")
           ?.getBoundingClientRect();
@@ -138,6 +176,7 @@ export function DrawCards({
         return;
       }
       if (toDivider) {
+        setClip(null);
         const divider = board.current
           ?.querySelector(".game-header")
           ?.getBoundingClientRect().bottom;
@@ -154,6 +193,42 @@ export function DrawCards({
         );
         return;
       }
+      const strip = board.current?.querySelector<HTMLElement>(".hand-scroll");
+      const stripBounds = handStripBounds(strip ?? null);
+      let remainingScroll = 0;
+      if (strip && stripBounds && plannedScroll.current?.key === request.key) {
+        const planned = plannedScroll.current;
+        const currentScroll = strip.scrollLeft;
+        const direction = Math.sign(planned.target - planned.start);
+        const reversed =
+          direction !== 0 &&
+          (currentScroll - planned.last) * direction < -1;
+        const reached = Math.abs(planned.target - currentScroll) <= 1;
+        if (reversed || reached) {
+          plannedScroll.current = null;
+        } else {
+          planned.last = currentScroll;
+          remainingScroll =
+            (planned.target - currentScroll) * stripBounds.scale;
+        }
+      }
+      if (
+        bounds &&
+        bounds.width > 0 &&
+        stripBounds &&
+        bounds.right > stripBounds.left &&
+        bounds.left < stripBounds.right
+      ) {
+        const layerScale = layer.current?.offsetWidth
+          ? bounds.width / layer.current.offsetWidth
+          : 1;
+        setClip({
+          left: Math.max(0, (stripBounds.left - bounds.left) / layerScale),
+          right: Math.max(0, (bounds.right - stripBounds.right) / layerScale),
+        });
+      } else {
+        setClip(null);
+      }
       const slots = [
         ...(board.current?.querySelectorAll<HTMLElement>(
           ".hand-card[data-card-id]",
@@ -164,14 +239,27 @@ export function DrawCards({
           const rect = slots
             .find((slot) => slot.dataset.cardId === card.id)
             ?.getBoundingClientRect();
-          return rect
-            ? {
-                x: rect.left - request.from.left,
-                y: rect.top - request.from.top,
-                sx: rect.width / (request.from.width || 1),
-                sy: rect.height / (request.from.height || 1),
-              }
-            : { x: 0, y: 0, sx: 1, sy: 1 };
+          if (!rect) return { x: 0, y: 0, sx: 1, sy: 1 };
+          const restingLeft = rect.left - remainingScroll;
+          const restingRight = restingLeft + rect.width;
+          let targetLeft = restingLeft;
+          let tucked: "left" | "right" | undefined;
+          if (stripBounds) {
+            if (restingLeft >= stripBounds.right) {
+              targetLeft = stripBounds.right - rect.width * 0.42;
+              tucked = "right";
+            } else if (restingRight <= stripBounds.left) {
+              targetLeft = stripBounds.left - rect.width * 0.58;
+              tucked = "left";
+            }
+          }
+          return {
+            x: targetLeft - request.from.left,
+            y: rect.top - request.from.top,
+            sx: rect.width / (request.from.width || 1),
+            sy: rect.height / (request.from.height || 1),
+            tucked,
+          };
         }),
       );
     };
@@ -205,9 +293,11 @@ export function DrawCards({
       className="draw-flight-layer"
       data-to-divider={toDivider}
       style={
-        divider === undefined
-          ? undefined
-          : { height: divider - origin.top, bottom: "auto", overflow: "hidden" }
+        divider !== undefined
+          ? { height: divider - origin.top, bottom: "auto", overflow: "hidden" }
+          : clip
+            ? { clipPath: `inset(0px ${clip.right}px 0px ${clip.left}px)` }
+            : undefined
       }
       aria-hidden="true"
     >
@@ -239,6 +329,7 @@ export function DrawCards({
               className="draw-card-flight"
               data-to-divider={toDivider}
               data-to-hand-drawer={toHandDrawer}
+              data-tucked={targets[i].tucked}
               key={card.id}
               style={
                 {
