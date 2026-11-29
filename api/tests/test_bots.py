@@ -472,6 +472,34 @@ def test_hard_sheds_debt_when_partner_is_about_to_go_out():
     assert bots.decide(view(game), "hard")["cardId"] == joker[0]
 
 
+def test_hard_never_discards_a_two_over_non_wilds_even_with_large_hand_or_urgent_table():
+    # Large unmelded hand where every non-wild has heavy pair/opponent penalties.
+    game = rig()
+    game["sides"][0]["score"] = 6000
+    game["sides"][1]["opened"] = True
+    for rank in ("4", "5", "6", "7"):
+        pile(game, rank, 5, team=1)
+    two = take(game, "2")
+    game["players"][0]["hand"] = two + take(game, "4", 4) + take(game, "5", 4) + take(game, "6", 4) + take(game, "7", 4)
+    cmd = bots.decide(view(game), "hard")
+    assert cmd["type"] == "discard" and cmd["cardId"] != two[0]
+
+    # Urgent table (opponent at 2 cards in foot, not yet 1-card imminent): keep both 2 and Joker.
+    game = rig()
+    game["sides"][1]["opened"] = True
+    book(game, "A", team=1)
+    book(game, "K", team=1, dirty=True)
+    game["players"][1].update(hand=take(game, "4", 2), inFoot=True)
+    two, joker, five = take(game, "2"), take(game, "Joker"), take(game, "5")
+    game["players"][0]["hand"] = two + joker + five
+    assert bots.decide(view(game), "hard")["cardId"] == five[0]
+
+    # Even with an opponent at 1 card in foot (imminent end), keep a 2 over a non-wild.
+    game["players"][1]["hand"] = take(game, "4", 1)
+    game["players"][0]["hand"] = two + five
+    assert bots.decide(view(game), "hard")["cardId"] == five[0]
+
+
 @pytest.mark.parametrize("difficulty", bots.DIFFICULTIES)
 def test_all_levels_are_deterministic_private_and_do_not_mutate_the_view(difficulty):
     game = chosen(fresh())

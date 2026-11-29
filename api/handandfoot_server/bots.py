@@ -38,6 +38,16 @@ def _urgent(view, player):
     return False
 
 
+def _imminent_end(view, player):
+    if view["stockCount"] <= view.get("drawCount", 2):
+        return True
+    return any(
+        p["id"] != player["id"] and p["inFoot"] and p["handCount"] <= 1
+        and view["sides"][p["team"]]["clean"] and view["sides"][p["team"]]["dirty"]
+        for p in view["players"]
+    )
+
+
 def choose_pile(view):
     previews = view["footPreview"]
     def card_score(card):
@@ -389,12 +399,17 @@ def decide(view, difficulty=DEFAULT_DIFFICULTY):
     next_player = view["players"][(seat + 1) % len(view["players"])]
     next_side = view["sides"][next_player["team"]]
     urgent = difficulty == "hard" and _urgent(view, player)
+    imminent = difficulty == "hard" and _imminent_end(view, player)
     next_clearing = not next_player["inFoot"] or (next_side["clean"] and next_side["dirty"])
     def discard_value(card):
         if card["rank"] == "3":
             return 1000 - card["value"]
-        if card["wild"] and not urgent:
-            return -100
+        if card["wild"]:
+            # Never throw a 2 over a non-wild card; only shed a 50-point Joker
+            # when the round is genuinely about to end.
+            if card["rank"] == "Joker" and imminent:
+                return card["value"]
+            return -10000 - card["value"]
         if urgent:
             return card["value"]
         if difficulty != "hard":
