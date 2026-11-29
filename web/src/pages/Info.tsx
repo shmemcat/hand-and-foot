@@ -331,7 +331,7 @@ export function About() {
         </p>
         <p>
           Hand and foot is THE game of choice for my family. We absolutely love
-          playing it together, in fact it's usually the activity of choice when
+          playing it together, in fact it's usually the preferred activity when
           we all get together for an entire day. It's hard to pick a favorite
           bit, but I think it's either when my Mom starts getting sick of her
           rotten luck and draws one card from each pile in efforts to get into
