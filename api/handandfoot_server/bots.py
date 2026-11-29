@@ -25,15 +25,32 @@ def _context(view):
 def _urgent(view, player):
     if view["stockCount"] <= view.get("drawCount", 2) * len(view["players"]):
         return True
-    return any(p["team"] != player["team"] and p["inFoot"] and p["handCount"] <= 3
-               and view["sides"][p["team"]]["clean"] and view["sides"][p["team"]]["dirty"]
-               for p in view["players"])
+    for p in view["players"]:
+        if not p["inFoot"]:
+            continue
+        side = view["sides"][p["team"]]
+        if not (side["clean"] and side["dirty"]):
+            continue
+        if p["team"] != player["team"] and p["handCount"] <= 3:
+            return True
+        if p["id"] != player["id"] and p["team"] == player["team"] and p["handCount"] <= 2:
+            return True
+    return False
 
 
 def choose_pile(view):
     previews = view["footPreview"]
+    def card_score(card):
+        # Take visible threes into the hand where they can be replaced or
+        # discarded immediately instead of trapping -300/-100 debt in the foot.
+        if card["redThree"]:
+            return 120
+        if card["rank"] == "3":
+            return 35
+        return card["value"]
     def value(cards):
-        return sum(max(card["value"], 0) for card in cards) + (20 if cards[0]["rank"] == cards[-1]["rank"] else 0)
+        pair = 20 if cards[0]["rank"] == cards[-1]["rank"] and cards[0]["rank"] != "3" else 0
+        return sum(card_score(card) for card in cards) + pair
     return {"type": "choose", "pile": max(range(2), key=lambda i: value(previews[i]))}
 
 
@@ -148,11 +165,15 @@ def _meld_options(view, hand, difficulty, pickup, *, finish=False):
             # A wildcard's flexibility matters until it completes a book.
             if not details["complete"]:
                 quality -= sum(2 * c["value"] + (20 if difficulty == "hard" else 5)
-                               for c in cards if c["wild"] and c["rank"] != details["rank"])
+                               for c in cards if c["wild"] and c["rank"] != details["rank"] and c["id"] != pickup)
             # Keep a promising natural pile available for the required clean book.
             if (difficulty == "hard" and not urgent and not side["clean"] and target
                     and kind == "set" and not target["dirty"] and details["dirty"]):
-                quality -= 500
+                other_clean = any(
+                    m is not target and m["kind"] == "set" and not m["dirty"] and len(m["cards"]) >= 4
+                    for m in side["melds"]
+                )
+                quality -= 100 if (other_clean and dirty and not side["dirty"]) else 500
             if clean and not side["clean"]:
                 quality += 180
             if dirty and not side["dirty"]:
@@ -209,10 +230,13 @@ def _meld_options(view, hand, difficulty, pickup, *, finish=False):
         for n in range(min(len(naturals), 7) + 1):
             limit = max(0, old_naturals + n - old_wilds - 1)
             if target and target["complete"]:
-                # A closed dirty book earns no new bonus. Save its wildcard
-                # capacity for clearing the hand or avoiding imminent debt.
-                if not target["dirty"] or not (urgent or finish):
+                # A closed dirty book earns no new bonus. Save hand wildcards
+                # for clearing the hand or avoiding imminent debt, though a
+                # discarded wild is lost if passed up.
+                if not target["dirty"]:
                     limit = 0
+                elif not (urgent or finish):
+                    limit = min(limit, 1 if wilds and wilds[0]["id"] == pickup else 0)
             # Extra naturals on an existing book remain playable on later actions.
             room = 3 if target and target["complete"] and target["dirty"] else max(0, 7 - len(existing) - n)
             limit = min(limit, len(wilds), room)
@@ -228,31 +252,35 @@ def _meld_options(view, hand, difficulty, pickup, *, finish=False):
     return buckets
 
 
-def _search_plan(view, difficulty, pickup=None, *, finish=False):
+def _search_plan_details(view, difficulty, pickup=None, *, finish=False):
     player, side = _context(view)
     hand = view["hand"] + ([view["discard"]] if pickup else [])
     if not hand:
-        return []
+        return [], 0
     required = 1 << (len(hand) - 1) if pickup else 0
     # mask, groups, opening points, quality, clean book, dirty book
     beam = [(0, [], 0, 0, bool(side["clean"]), bool(side["dirty"]))]
     width = 24 if difficulty == "hard" else 8
 
-    def rank(plan):
+    def score(plan):
         mask, groups, points, quality, clean, dirty = plan
         remaining = len(hand) - mask.bit_count() + bool(pickup)
         if groups:
             if not side["opened"] and points >= side["opening"]:
                 quality += 120
-            if not player["inFoot"] and len(hand) == mask.bit_count():
+            if not player["inFoot"] and len(hand) == mask.bit_count() and (pickup or view["phase"] == "play"):
                 quality += 180  # Playing into the foot preserves this turn.
-            elif player["inFoot"] and remaining == 1 and clean and dirty:
+            elif player["inFoot"] and remaining == 1 and clean and dirty and (pickup or view["phase"] == "play"):
                 quality += 250
         if difficulty == "hard":
             quality += sum(35 for i, card in enumerate(hand) if not mask & (1 << i) and card["wild"])
+        return quality
+
+    def rank(plan):
+        mask, _, points, _, _, _ = plan
         # Preserve opening/pickup candidates even when an attractive partial plan
         # cannot meet those mandatory constraints.
-        return (not required or bool(mask & required), side["opened"] or points >= side["opening"], quality, points)
+        return (not required or bool(mask & required), side["opened"] or points >= side["opening"], score(plan), points)
 
     for options in _meld_options(view, hand, difficulty, pickup, finish=finish):
         expanded = list(beam)
@@ -286,7 +314,15 @@ def _search_plan(view, difficulty, pickup=None, *, finish=False):
         return not finish or (remaining <= 1 and (not player["inFoot"] or (remaining == 1 and clean and dirty)))
 
     valid = [plan for plan in beam if eligible(plan)]
-    return max(valid, key=rank)[1] if valid else []
+    if not valid:
+        idle = sum(35 for card in view["hand"] if card["wild"]) if difficulty == "hard" else 0
+        return [], idle
+    best = max(valid, key=rank)
+    return best[1], score(best)
+
+
+def _search_plan(view, difficulty, pickup=None, *, finish=False):
+    return _search_plan_details(view, difficulty, pickup, finish=finish)[0]
 
 
 def plan_melds(view, difficulty=DEFAULT_DIFFICULTY):
@@ -311,10 +347,23 @@ def decide(view, difficulty=DEFAULT_DIFFICULTY):
         top = view.get("discard")
         if (difficulty != "easy" and not view.get("pickupDrawPending")
                 and top and top["rank"] != "3"
-                and view["stockCount"] >= view.get("drawCount", 2)):
-            groups = _search_plan(view, difficulty, pickup=top["id"])
-            if groups and (difficulty != "hard" or sum(len(g["cardIds"]) for g in groups) >= 3):
-                return {"type": "pickup", "groups": groups}
+                and view["stockCount"] >= 1):
+            groups, pickup_score = _search_plan_details(view, difficulty, pickup=top["id"])
+            if groups:
+                if difficulty != "hard":
+                    return {"type": "pickup", "groups": groups}
+                player, side = _context(view)
+                _, base_score = _search_plan_details(view, difficulty)
+                draw_count = view.get("drawCount", 2)
+                # While clearing into the foot or going out, any positive-gain
+                # pickup avoids the net +1 hand bloat of a two-card stock draw.
+                clearing = not player["inFoot"] or (side["clean"] and side["dirty"])
+                if _urgent(view, player) or (clearing and draw_count <= 2):
+                    threshold = 1
+                else:
+                    threshold = 35 + 40 * max(0, draw_count - 2)
+                if pickup_score - base_score >= threshold:
+                    return {"type": "pickup", "groups": groups}
         return {"type": "draw"}
     player, side = _context(view)
     red = [card for card in view["hand"] if card["redThree"]]
@@ -340,26 +389,37 @@ def decide(view, difficulty=DEFAULT_DIFFICULTY):
     next_player = view["players"][(seat + 1) % len(view["players"])]
     next_side = view["sides"][next_player["team"]]
     urgent = difficulty == "hard" and _urgent(view, player)
+    next_clearing = not next_player["inFoot"] or (next_side["clean"] and next_side["dirty"])
     def discard_value(card):
         if card["rank"] == "3":
             return 1000 - card["value"]
         if card["wild"] and not urgent:
             return -100
-        value = card["value"] if urgent else card["value"] - 15 * counts[card["rank"]] - (30 if card["rank"] in useful else 0)
-        if difficulty == "hard":
-            if next_player["team"] != player["team"] and next_side["opened"]:
-                for meld in next_side["melds"]:
-                    if len(meld["cards"]) == 6:
-                        continue  # The discard cannot be used as a seventh card.
-                    try:
-                        meld_details([*meld["cards"], card], meld["kind"], existing=meld)
-                    except ValueError:
-                        continue
-                    value -= 10 if not meld["complete"] else 0
-            # Preserve adjacent cards for a future natural straight flush.
-            if card["rank"] in RANKS:
-                position = RANKS.index(card["rank"])
-                value -= 12 * sum(c["suit"] == card["suit"] and c["rank"] in RANKS
-                                  and abs(RANKS.index(c["rank"]) - position) == 1 for c in view["hand"])
+        if urgent:
+            return card["value"]
+        if difficulty != "hard":
+            return card["value"] - 15 * counts[card["rank"]] - (30 if card["rank"] in useful else 0)
+        value = card["value"] - 25 * counts[card["rank"]] - (35 if card["rank"] in useful else 0)
+        if next_player["team"] != player["team"] and next_side["opened"]:
+            for meld in next_side["melds"]:
+                if len(meld["cards"]) == 6:
+                    continue  # The discard cannot be used as a seventh card.
+                try:
+                    meld_details([*meld["cards"], card], meld["kind"], existing=meld)
+                except ValueError:
+                    continue
+                if not meld["complete"]:
+                    value -= 40 if meld["kind"] == "run" or len(meld["cards"]) >= 5 else 30
+                elif next_clearing:
+                    value -= 15
+                else:
+                    value -= 5
+        # Preserve adjacent unique ranks for a future natural straight flush.
+        if card["rank"] in RANKS:
+            position = RANKS.index(card["rank"])
+            adjacent = {c["rank"] for c in view["hand"]
+                        if c["suit"] == card["suit"] and c["rank"] in RANKS
+                        and abs(RANKS.index(c["rank"]) - position) == 1}
+            value -= 8 * len(adjacent)
         return value
     return {"type": "discard", "cardId": max(view["hand"], key=discard_value)["id"]}

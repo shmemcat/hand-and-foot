@@ -288,6 +288,190 @@ def test_hard_sheds_high_debt_when_an_opponent_can_go_out():
     assert bots.decide(view(game), "hard")["cardId"] == joker[0]
 
 
+@pytest.mark.parametrize("hand_queens", [0, 1])
+def test_hard_picks_up_discard_to_advance_or_complete_needed_clean_book(hand_queens):
+    game = rig()
+    game["phase"] = "draw"
+    game["sides"][0]["opened"] = True
+    book(game, "9", dirty=True)
+    target = pile(game, "Q", 5)
+    game["discard"] = take(game, "Q")
+    game["players"][0]["hand"] = take(game, "Q", hand_queens) + take(game, "5") + take(game, "7")
+    command = bots.decide(view(game), "hard")
+    assert command["type"] == "pickup"
+    result = engine.apply(game, 0, command)
+    updated = next(m for m in result["sides"][0]["melds"] if m["id"] == target["id"])
+    assert len(updated["cardIds"]) == 6 + hand_queens
+    assert not updated["dirty"]
+    assert updated["complete"] == bool(hand_queens)
+
+
+@pytest.mark.parametrize("wild", ["2", "Joker"])
+def test_hard_picks_up_discarded_wild_for_dirty_pile_without_ruining_clean_prospect(wild):
+    game = rig()
+    game["phase"] = "draw"
+    game["sides"][0]["opened"] = True
+    pile(game, "Q", 5)
+    game["discard"] = take(game, wild)
+    game["players"][0]["hand"] = take(game, "5") + take(game, "7")
+    assert bots.decide(view(game), "hard") == {"type": "draw"}
+
+    dirty_target = pile(game, "6", 3, dirty=True)
+    command = bots.decide(view(game), "hard")
+    assert command["type"] == "pickup"
+    result = engine.apply(game, 0, command)
+    updated = next(m for m in result["sides"][0]["melds"] if m["id"] == dirty_target["id"])
+    assert len(updated["cardIds"]) == 5
+
+
+@pytest.mark.parametrize("rank", ["4", "9"])
+def test_hard_picks_up_playable_discard_on_completed_book_to_reach_foot_or_go_out(rank):
+    game = rig()
+    game["phase"] = "draw"
+    game["sides"][0]["opened"] = True
+    book(game, rank)
+    game["discard"] = take(game, rank)
+    game["players"][0]["hand"] = take(game, "5") + take(game, "7")
+    # Still in hand: take the playable discard to avoid hand bloat on the way to the foot.
+    command = bots.decide(view(game), "hard")
+    assert command["type"] == "pickup"
+    result = engine.apply(game, 0, command)
+    assert len(result["sides"][0]["melds"][0]["cardIds"]) == 8
+
+    # In foot without both required books: draw from the stack instead of padding a closed book.
+    game["players"][0]["inFoot"] = True
+    assert bots.decide(view(game), "hard") == {"type": "draw"}
+
+    # Urgent round end still banks the guaranteed points.
+    public = view(game)
+    public["stockCount"] = 2
+    assert bots.decide(public, "hard")["type"] == "pickup"
+
+    # Once both clean and dirty books are complete in the foot, pick up again to avoid hand bloat.
+    book(game, "K", dirty=True)
+    command = bots.decide(view(game), "hard")
+    assert command["type"] == "pickup"
+    engine.apply(game, 0, command)
+
+
+def test_hard_weighs_catchup_draw_against_small_discard_pickup():
+    game = rig()
+    game["phase"] = "draw"
+    game["sides"][0]["opened"] = True
+    game["sides"][1]["score"] = 6000
+    pile(game, "4", 2, dirty=True)
+    game["discard"] = take(game, "4")
+    game["players"][0]["hand"] = take(game, "5") + take(game, "7")
+    assert view(game)["drawCount"] == 3
+    assert bots.decide(view(game), "hard") == {"type": "draw"}
+
+    pile(game, "Q", 5)
+    game["discard"].extend(take(game, "Q"))
+    command = bots.decide(view(game), "hard")
+    assert command["type"] == "pickup"
+    engine.apply(game, 0, command)
+
+
+@pytest.mark.parametrize("in_foot", [False, True])
+def test_hard_picks_up_to_clear_hand_into_foot_or_go_out(in_foot):
+    game = rig()
+    game["phase"] = "draw"
+    game["sides"][0]["opened"] = True
+    book(game, "Q")
+    book(game, "9", dirty=True)
+    game["players"][0]["inFoot"] = in_foot
+    game["players"][0]["hand"] = take(game, "Q")
+    game["discard"] = take(game, "Q")
+    command = bots.decide(view(game), "hard")
+    assert command["type"] == "pickup"
+    result = engine.apply(game, 0, command)
+    assert result["players"][0]["hand"] == []
+    assert result["pickupDrawPending"]
+
+
+def test_choose_pile_takes_visible_red_three_into_hand_instead_of_trapping_in_foot():
+    game = fresh()
+    public = view(game, 0)
+    public["footPreview"] = [
+        [
+            {"id": "r3", "rank": "3", "suit": "hearts", "value": -300, "wild": False, "redThree": True},
+            {"id": "c4", "rank": "4", "suit": "clubs", "value": 5, "wild": False, "redThree": False},
+        ],
+        [
+            {"id": "c5", "rank": "5", "suit": "clubs", "value": 5, "wild": False, "redThree": False},
+            {"id": "c6", "rank": "6", "suit": "clubs", "value": 5, "wild": False, "redThree": False},
+        ],
+    ]
+    assert bots.choose_pile(public) == {"type": "choose", "pile": 0}
+
+
+def test_hard_keeps_pair_of_aces_over_singleton_or_two_card_flush_stub():
+    game = rig()
+    aces = take(game, "A", 2)
+    four = take(game, "4", 1, "spades")
+    game["players"][0]["hand"] = aces + four
+    assert bots.decide(view(game), "hard")["cardId"] == four[0]
+
+    five = take(game, "5", 1, "spades")
+    game["players"][0]["hand"] = four + five + aces
+    assert bots.decide(view(game), "hard")["cardId"] in (four[0], five[0])
+
+
+def test_hard_avoids_feeding_next_opponents_ace_pile_or_completed_book():
+    game = rig()
+    game["sides"][0]["opened"] = game["sides"][1]["opened"] = True
+    pile(game, "A", 5, team=1)
+    ace, four = take(game, "A"), take(game, "4")
+    game["players"][0]["hand"] = ace + four
+    assert bots.decide(view(game), "hard")["cardId"] == four[0]
+
+    game = rig()
+    game["sides"][0]["opened"] = game["sides"][1]["opened"] = True
+    book(game, "K", team=1)
+    king, four = take(game, "K"), take(game, "4")
+    game["players"][0]["hand"] = king + four
+    assert bots.decide(view(game), "hard")["cardId"] == four[0]
+
+
+@pytest.mark.parametrize("wild", ["2", "Joker"])
+def test_hard_picks_up_discarded_wild_onto_completed_dirty_book(wild):
+    game = rig()
+    game["phase"] = "draw"
+    game["sides"][0]["opened"] = True
+    target = pile(game, "9", 6, dirty=True)
+    game["discard"] = take(game, wild)
+    game["players"][0]["hand"] = take(game, "5") + take(game, "7")
+    command = bots.decide(view(game), "hard")
+    assert command["type"] == "pickup"
+    result = engine.apply(game, 0, command)
+    updated = next(m for m in result["sides"][0]["melds"] if m["id"] == target["id"])
+    assert len(updated["cardIds"]) == 8
+
+
+def test_hard_completes_needed_dirty_book_when_another_clean_prospect_remains():
+    game = rig()
+    game["sides"][0]["opened"] = True
+    pile(game, "Q", 5)
+    pile(game, "K", 5)
+    game["players"][0]["hand"] = take(game, "Joker") + take(game, "2") + take(game, "4")
+    command = bots.decide(view(game), "hard")
+    assert command["type"] == "meld"
+    result = engine.apply(game, 0, command)
+    assert any(m["complete"] and m["dirty"] for m in result["sides"][0]["melds"])
+    assert any(not m["dirty"] and len(m["cardIds"]) == 5 for m in result["sides"][0]["melds"])
+
+
+def test_hard_sheds_debt_when_partner_is_about_to_go_out():
+    game = rig()
+    game["sides"][0]["opened"] = True
+    book(game, "A", team=0)
+    book(game, "K", team=0, dirty=True)
+    game["players"][3].update(hand=take(game, "4"), inFoot=True)
+    joker = take(game, "Joker")
+    game["players"][0]["hand"] = joker + take(game, "5")
+    assert bots.decide(view(game), "hard")["cardId"] == joker[0]
+
+
 @pytest.mark.parametrize("difficulty", bots.DIFFICULTIES)
 def test_all_levels_are_deterministic_private_and_do_not_mutate_the_view(difficulty):
     game = chosen(fresh())
