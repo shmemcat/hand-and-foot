@@ -37,6 +37,7 @@ export function ProfileIcon({
     <svg
       viewBox={displayedArtwork.viewBox}
       fill="currentColor"
+      overflow="visible"
       aria-hidden="true"
       className={disconnected && !bot ? "fa-solid fa-link-broken" : undefined}
     >

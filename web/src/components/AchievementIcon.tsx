@@ -7,7 +7,12 @@ export function AchievementIcon({ name }: { name: string }) {
   const artwork = achievementIconData[name];
   if (!artwork) return <ProfileIcon name={name} />;
   return (
-    <svg viewBox={artwork.viewBox} fill="currentColor" aria-hidden="true">
+    <svg
+      viewBox={artwork.viewBox}
+      fill="currentColor"
+      overflow="visible"
+      aria-hidden="true"
+    >
       {artwork.paths.map((path, index) => (
         <path key={index} d={path} />
       ))}
