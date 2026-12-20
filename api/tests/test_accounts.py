@@ -190,3 +190,93 @@ def test_private_deletion_scrubs_and_fences_stale_requests(app):
         assert "account:1" not in str(MatchResult.query.one().payload)
         assert "Player1" not in str(MatchResult.query.one().payload)
         assert MatchResult.query.one().payload["players"][0]["accountId"] is None
+
+
+def test_deletion_retry_short_circuits_without_rescanning_rooms_or_results(app):
+    from sqlalchemy import event
+    http, headers = client(app)
+    sign_in(http)
+    create(http, headers, playMode="practice")
+    with app.app_context():
+        db.session.add(MatchResult(id=uuid.uuid4().hex, completed_at=time.time(), payload={"players": [{"key": "account:1", "accountId": 1, "team": 0}]}))
+        db.session.commit()
+    endpoint = "/_internal/games/v1/handandfoot/delete-user"
+    auth = {"X-Cards-Service": "accounts", "Authorization": "Bearer " + "callback-key-" * 4}
+    first = {"user_id": 1, "request_id": uuid.uuid4().hex}
+    assert http.post(endpoint, headers=auth, json=first).status_code == 200
+    statements = []
+    listener = lambda conn, cursor, statement, params, ctx, many: statements.append(statement)
+    with app.app_context():
+        event.listen(db.engine, "before_cursor_execute", listener)
+    try:
+        retry = {"user_id": 1, "request_id": uuid.uuid4().hex}
+        result = http.post(endpoint, headers=auth, json=retry)
+        assert result.status_code == 200
+        assert result.json == {"version": 1, "deleted": True, "request_id": retry["request_id"]}
+    finally:
+        with app.app_context():
+            event.remove(db.engine, "before_cursor_execute", listener)
+    assert statements and all("rooms" not in s.lower() and "match_results" not in s.lower() for s in statements)
+
+
+def test_deletion_rolls_back_and_returns_503_on_database_error(app, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+    http, headers = client(app)
+    sign_in(http)
+    room = create(http, headers, playMode="practice")
+    endpoint = "/_internal/games/v1/handandfoot/delete-user"
+    auth = {"X-Cards-Service": "accounts", "Authorization": "Bearer " + "callback-key-" * 4}
+    payload = {"user_id": 1, "request_id": uuid.uuid4().hex}
+    real_commit = db.session.commit
+
+    def fail_once():
+        raise OperationalError("COMMIT", {}, Exception("database locked"))
+
+    monkeypatch.setattr(db.session, "commit", fail_once)
+    failed = http.post(endpoint, headers=auth, json=payload)
+    assert failed.status_code == 503
+    monkeypatch.setattr(db.session, "commit", real_commit)
+    with app.app_context():
+        assert DeletedAccount.query.count() == 0
+        assert "account:1" in str(db.session.get(Room, room["code"]).payload)
+    retried = http.post(endpoint, headers=auth, json=payload)
+    assert retried.status_code == 200 and retried.json["deleted"] is True
+    with app.app_context():
+        assert DeletedAccount.query.count() == 1
+        assert "account:1" not in str(db.session.get(Room, room["code"]).payload)
+
+
+def test_deletion_disconnects_deleted_user_sockets_without_holding_room_lock(app, monkeypatch):
+    one, one_headers = client(app)
+    two, two_headers = client(app)
+    sign_in(one, "1")
+    sign_in(two, "2")
+    room = create(one, one_headers, capacity=2, scoringMode="individual")
+    assert two.post(f'{ROOT}/rooms/{room["code"]}/join', headers=two_headers, json={"name": "Two", "seat": 1}).status_code == 200
+    sock1 = app.extensions["socketio"].test_client(app, namespace=NAMESPACE, flask_test_client=one,
+        auth={"csrf": one_headers["X-Handandfoot-CSRF"]}, headers={"Origin": "http://127.0.0.1:3004"})
+    sock2 = app.extensions["socketio"].test_client(app, namespace=NAMESPACE, flask_test_client=two,
+        auth={"csrf": two_headers["X-Handandfoot-CSRF"]}, headers={"Origin": "http://127.0.0.1:3004"})
+    assert sock1.emit("handandfoot:subscribe", {"code": room["code"]}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    assert sock2.emit("handandfoot:subscribe", {"code": room["code"]}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    sock2.get_received(NAMESPACE)
+
+    lock_states = []
+    server = app.extensions["socketio"].server
+    real_disconnect = server.disconnect
+
+    def checked_disconnect(sid, namespace=None):
+        lock_states.append(app.extensions["room_lock"]._is_owned())
+        return real_disconnect(sid, namespace=namespace)
+
+    monkeypatch.setattr(server, "disconnect", checked_disconnect)
+    auth = {"X-Cards-Service": "accounts", "Authorization": "Bearer " + "callback-key-" * 4}
+    response = one.post("/_internal/games/v1/handandfoot/delete-user", headers=auth,
+                        json={"user_id": 1, "request_id": uuid.uuid4().hex})
+    assert response.status_code == 200 and response.json["deleted"] is True
+    assert lock_states == [False]
+    assert not sock1.is_connected(NAMESPACE)
+    assert sock2.is_connected(NAMESPACE)
+    events = sock2.get_received(NAMESPACE)
+    assert any(event["name"] == "handandfoot:updated" for event in events)
+    sock2.disconnect(namespace=NAMESPACE)

@@ -25,7 +25,6 @@ def bot_seat(game):
 
 def round_ready(game):
     return (game["phase"] == "round_over"
-            and any(p["bot"] for p in game["players"])
             and all(p["bot"] or p["id"] in game["ready"] for p in game["players"]))
 
 

@@ -27,6 +27,9 @@ def depart(data, player, reason="left"):
     elif playing:
         if data["scoringMode"] == "partnership" and any(p.get("key") and p["team"] == player["team"] for p in remaining):
             player.update(bot=True, away=False, conceded=True, botDifficulty="hard", name=player["name"] + " (bot)")
+            if game["phase"] == "round_over" and all(p["bot"] or p["id"] in game["ready"] for p in game["players"]):
+                game["dealer"] = (game["dealer"] + 1) % len(game["players"])
+                engine.deal_round(game)
         else:
             engine.remove_side(game, player["team"])
             data["capacity"] = len(game["players"])

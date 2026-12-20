@@ -98,6 +98,8 @@ def create_app(config=None):
     socket_actors = {}
     subscriptions = {}
     spectator_rooms = {}
+    empty_lobbies = {}
+    lobby_departures = {}
     next_storage_cleanup = [time.monotonic() + CLEANUP_INTERVAL_SECONDS]
 
     def cleanup_storage(now=None):
@@ -323,8 +325,23 @@ def create_app(config=None):
     def announce(code, revision):
         socketio.emit("handandfoot:updated", {"code": code, "revision": revision}, to=code, namespace=NAMESPACE)
 
+    def disconnect_principal(principal):
+        with lock:
+            sids = [sid for sid, actor_key in list(socket_actors.items()) if actor_key == principal]
+            for sid in sids:
+                socket_actors.pop(sid, None)
+                spectator_rooms.pop(sid, None)
+                previous = subscriptions.pop(sid, None)
+                if previous:
+                    lobby_departures.pop(previous, None)
+        for sid in sids:
+            try:
+                socketio.server.disconnect(sid, namespace=NAMESPACE)
+            except Exception:
+                app.logger.debug("Socket disconnect skipped for %s", sid, exc_info=True)
+
     from .account_cleanup import register_cleanup
-    register_cleanup(app, lock, announce)
+    register_cleanup(app, lock, announce, disconnect_principal)
 
     def utc_offset():
         value = request.headers.get("X-Handandfoot-UTC-Offset")
@@ -728,8 +745,6 @@ def create_app(config=None):
             presence(*previous, away=True)
             schedule_lobby_disconnect(*previous)
 
-    empty_lobbies = {}
-    lobby_departures = {}
     def schedule_lobby_disconnect(code, pid):
         row = db.session.get(Room, code)
         if not row or row.payload["playMode"] != "online" or row.payload["status"] == "closed":

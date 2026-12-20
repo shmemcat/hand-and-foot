@@ -116,3 +116,22 @@ it("treats a natural book of twos as clean and includes the required pickup draw
     goingOutRequirement(true, hand, [clean, dirty], draft, discard, 1),
   ).toBeNull();
 });
+
+it("rejects extending an open twos pile with ordinary natural cards when checking going-out drafts", () => {
+  const openTwos = pile("twos", ["2", "2", "2"]);
+  const hand = [
+    card("f1", "5"),
+    card("f2", "5"),
+    card("f3", "5"),
+    card("f4", "5"),
+    card("keep", "4"),
+  ];
+  expect(
+    goingOutRequirement(
+      true,
+      hand,
+      [clean, openTwos],
+      [{ meldId: "twos", cardIds: ["f1", "f2", "f3", "f4"] }],
+    ),
+  ).toBe("Those cards cannot be added to that pile.");
+});

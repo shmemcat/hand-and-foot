@@ -281,3 +281,43 @@ it("preserves book restrictions when suggesting hand cards for a discarded wild"
     ]).size,
   ).toBe(0);
 });
+
+it("rejects ordinary natural cards added to a pile or book of twos instead of mutating its rank", () => {
+  const fives = cards("5", "5", "5", "5").map((card) => ({
+    ...card,
+    id: `hand-${card.id}`,
+  }));
+  const moreFives = cards("5", "5", "5", "5", "5", "5", "5", "5").map(
+    (card) => ({ ...card, id: `hand-more-${card.id}` }),
+  );
+  const openTwos = pickupPile(["2", "2", "2"]);
+  const dirtyTwos = pickupPile(["2", "2", "2", "2", "Joker", "Joker", "Joker"]);
+  const cleanTwos = pickupPile(Array(7).fill("2"));
+
+  expect(canExtendMeld(openTwos, fives)).toBe(false);
+  expect(canExtendMeld(dirtyTwos, moreFives)).toBe(false);
+  expect(canExtendMeld(cleanTwos, moreFives)).toBe(false);
+  expect(
+    canExtendMeld(
+      openTwos,
+      cards("3").map((card) => ({ ...card, id: `hand-${card.id}` })),
+    ),
+  ).toBe(false);
+
+  const [two, joker] = cards("2", "Joker").map((card) => ({
+    ...card,
+    id: `hand-valid-${card.id}`,
+  }));
+  expect(canExtendMeld(openTwos, [two, joker])).toBe(true);
+});
+
+it("does not suggest picking up an ordinary discard into an existing pile of twos", () => {
+  const fiveDiscard: Card = { ...discard, id: "discard-5", rank: "5" };
+  const openTwos = pickupPile(["2", "2", "2"]);
+  // Only one 5 in hand cannot form a new set of 5s, and must not hijack the 2s pile.
+  const singleFive = cards("5").map((card) => ({
+    ...card,
+    id: `hand-${card.id}`,
+  }));
+  expect(pickupPlayableCards(singleFive, fiveDiscard, [openTwos]).size).toBe(0);
+});

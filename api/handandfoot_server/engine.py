@@ -405,6 +405,8 @@ def remove_side(game, team):
             old_team = side["team"]
             side["team"] = mapping[old_team]
             side["usedPiles"] = [f'reds:{side["team"]}' if pile == f"reds:{old_team}" else pile for pile in side["usedPiles"]]
+    removed_ids = {p["id"] for p in removed}
+    game["ready"] = [pid for pid in game.get("ready", []) if pid not in removed_ids]
     if len(game["sides"]) == 1:
         # A forfeited match is available for review, but is not a completed score.
         game.update(phase="finished", winners=[0], endedByConcession=True, message="The other teams conceded.")
@@ -413,6 +415,9 @@ def remove_side(game, team):
     elif game["phase"] == "scoring" and all(s["confirmed"] for s in review["sides"]):
         from .scoring import complete
         complete(game)
+    elif game["phase"] == "round_over" and all(p["bot"] or p["id"] in game["ready"] for p in remaining):
+        game["dealer"] = (game["dealer"] + 1) % len(remaining)
+        deal_round(game)
     if game["phase"] in ("draw", "play"):
         game["message"] = f'{actor["name"]}’s turn.'
     assert_conservation(game)

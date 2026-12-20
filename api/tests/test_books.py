@@ -163,3 +163,56 @@ def test_bot_adds_to_a_completed_clean_book_without_dirtying_it(rank):
     assert groups[0] == {"meldId": target["id"], "cardIds": natural}
     result = engine.apply(game, 0, {"type": "meld", "groups": groups})
     assert result["sides"][0]["melds"][0]["bonus"] == 500
+
+
+@pytest.mark.parametrize("existing_ranks,add_count", [
+    (["2", "2", "2"], 4),
+    (["2", "2", "2", "Joker"], 5),
+    (["2", "2", "2", "2", "Joker", "Joker", "Joker"], 8),
+    (["2", "2", "2", "2", "2", "2", "2"], 8),
+])
+def test_twos_meld_rejects_natural_cards_and_keeps_its_rank(existing_ranks, add_count):
+    game = rig()
+    ids = []
+    for rank in existing_ranks:
+        ids.extend(take(game, rank))
+    target = {"id": "twos", "creator": "0", "kind": "set", "cardIds": ids,
+              **meld_details([game["cards"][i] for i in ids])}
+    assert target["rank"] == "2"
+    game["sides"][0].update(opened=True, melds=[target])
+    fives = take(game, "5", add_count)
+    tail = take(game, "4")
+    game["players"][0]["hand"] = fives + tail
+    before = copy.deepcopy(game)
+    with pytest.raises(ValueError, match="same rank"):
+        engine.apply(game, 0, {"type": "meld", "groups": [{"meldId": "twos", "cardIds": fives}]})
+    assert game == before
+    assert game["sides"][0]["melds"][0]["rank"] == "2"
+    engine.assert_conservation(game)
+
+
+def test_open_twos_pile_still_accepts_twos_and_jokers_and_bots_do_not_mutate_rank():
+    game = rig()
+    ids = take(game, "2", 3)
+    target = {"id": "twos", "creator": "0", "kind": "set", "cardIds": ids,
+              **meld_details([game["cards"][i] for i in ids])}
+    game["sides"][0].update(opened=True, melds=[target])
+    two, joker, tail = take(game, "2"), take(game, "Joker"), take(game, "4")
+    game["players"][0]["hand"] = two + joker + tail
+    extended = engine.apply(game, 0, {"type": "meld", "groups": [{"meldId": "twos", "cardIds": two + joker}]})
+    meld = extended["sides"][0]["melds"][0]
+    assert meld["rank"] == "2" and meld["dirty"] and len(meld["cardIds"]) == 5
+
+    for difficulty in bots.DIFFICULTIES:
+        bot_game = rig()
+        bot_ids = take(bot_game, "2", 3)
+        bot_target = {"id": "twos", "creator": "0", "kind": "set", "cardIds": bot_ids,
+                      **meld_details([bot_game["cards"][i] for i in bot_ids])}
+        bot_game["sides"][0].update(opened=True, melds=[bot_target])
+        bot_game["players"][0]["hand"] = take(bot_game, "5", 4) + take(bot_game, "4")
+        view = engine.project(bot_game, "0") | {"viewerId": "0"}
+        groups = bots.plan_melds(view, difficulty)
+        assert groups and all(group.get("meldId") != "twos" for group in groups)
+        after = engine.apply(bot_game, 0, {"type": "meld", "groups": groups})
+        by_id = {m["id"]: m for m in after["sides"][0]["melds"]}
+        assert by_id["twos"]["rank"] == "2" and len(by_id["twos"]["cardIds"]) == 3

@@ -72,3 +72,25 @@ def test_pending_work_survives_restart_and_rollback_does_not_publish_it(app):
         assert code in app.extensions["handandfoot_work"]
         db.session.rollback()
         assert code in app.extensions["handandfoot_work"]
+
+
+def test_work_queue_recovers_all_human_round_over_when_all_humans_are_ready(app):
+    game = engine.new_game([
+        dict(id="p0", name="One", key="account:1", bot=False, lastSeen=time.time(), away=False),
+        dict(id="p1", name="Two", key="account:2", bot=False, lastSeen=time.time(), away=False),
+    ], "individual", seed=7)
+    game.update(phase="round_over", ready=["p0", "p1"])
+    with app.app_context():
+        db.session.add(Room(code="READY1", updated_at=time.time(), payload={
+            "code": "READY1", "status": "playing", "playMode": "online",
+            "scoringMode": "individual", "capacity": 2, "targetScore": 10000,
+            "hostId": "p0", "revision": 1, "token": engine.uid(),
+            "players": copy.deepcopy(game["players"]), "game": game,
+        }))
+        db.session.commit()
+    assert "READY1" in app.extensions["handandfoot_work"]
+    app.extensions["tick"]()
+    with app.app_context():
+        updated = db.session.get(Room, "READY1").payload["game"]
+        assert updated["phase"] == "choose" and updated["round"] == 2
+        engine.assert_conservation(updated)

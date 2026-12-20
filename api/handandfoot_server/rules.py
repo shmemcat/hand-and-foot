@@ -97,7 +97,7 @@ def meld_details(cards, kind="set", *, existing=None):
     if kind == "run":
         if any(card["rank"] not in RANKS or card["wild"] for card in cards):
             raise ValueError("A straight flush uses natural cards from four through ace.")
-        if len({card["suit"] for card in cards}) != 1:
+        if len({card["suit"] for card in cards}) != 1 or (existing and cards[0]["suit"] != existing["rank"]):
             raise ValueError("Every straight-flush card must have the same suit.")
         positions = sorted(RANKS.index(card["rank"]) for card in cards)
         if len(set(positions)) != len(positions) or positions != list(range(positions[0], positions[-1] + 1)):
@@ -106,9 +106,16 @@ def meld_details(cards, kind="set", *, existing=None):
                 "bonus": FAMILY.flush_bonus + (len(cards) - 7) * FAMILY.flush_extra if len(cards) >= 7 else 0}
     if kind != "set":
         raise ValueError("Unknown pile type.")
-    # Twos are natural only when the pile has no ordinary natural rank.
-    natural = [card for card in cards if not card["wild"]] or [card for card in cards if card["rank"] == "2"]
-    if not natural or any(card["rank"] == "3" for card in natural):
+    if any(card["rank"] == "3" for card in cards):
+        raise ValueError("Threes and Joker-only piles cannot be melded as a matching set.")
+    if existing:
+        if any(not card["wild"] and card["rank"] != existing["rank"] for card in cards):
+            raise ValueError("Natural cards in a pile must have the same rank.")
+        natural = [card for card in cards if card["rank"] == existing["rank"]]
+    else:
+        # Twos are natural only when the pile has no ordinary natural rank.
+        natural = [card for card in cards if not card["wild"]] or [card for card in cards if card["rank"] == "2"]
+    if not natural or any(card["rank"] == "Joker" for card in natural):
         raise ValueError("Threes and Joker-only piles cannot be melded as a matching set.")
     if len({card["rank"] for card in natural}) != 1:
         raise ValueError("Natural cards in a pile must have the same rank.")

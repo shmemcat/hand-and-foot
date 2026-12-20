@@ -48,14 +48,20 @@ export function detectMeldKind(cards: readonly Card[]): MeldKind | null {
   return isValidMeld(cards, "run") ? "run" : null;
 }
 
-/** Closed books keep their type; twos are natural in a matching book of twos. */
+/** Closed books keep their type; existing piles keep their rank and twos stay natural in a book of twos. */
 export function canExtendMeld(meld: Meld, additions: readonly Card[]): boolean {
-  return (
-    additions.length > 0 &&
-    (!(meld.kind === "set" && meld.complete && !meld.dirty) ||
-      additions.every((card) => card.rank === meld.rank)) &&
-    isValidMeld([...meld.cards, ...additions], meld.kind)
-  );
+  if (additions.length === 0) return false;
+  if (meld.kind === "set") {
+    if (additions.some((card) => card.rank !== meld.rank && !card.wild))
+      return false;
+    if (
+      meld.complete &&
+      !meld.dirty &&
+      additions.some((card) => card.rank !== meld.rank)
+    )
+      return false;
+  }
+  return isValidMeld([...meld.cards, ...additions], meld.kind);
 }
 
 /** Cards that can join the pending discard in at least one completable pile. */

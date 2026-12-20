@@ -44,14 +44,21 @@ export function goingOutRequirement(
         : "Those cards cannot be added to that pile.";
     const combined = [...(target?.cards ?? []), ...additions];
     const kind = target?.kind ?? draft.kind ?? "set";
-    const natural = combined.filter((card) => !card.wild);
-    const naturals = natural.length
-      ? natural
-      : combined.filter((card) => card.rank === "2");
+    const naturals =
+      target && kind === "set"
+        ? combined.filter((card) => card.rank === target.rank)
+        : (() => {
+            const natural = combined.filter((card) => !card.wild);
+            return natural.length
+              ? natural
+              : combined.filter((card) => card.rank === "2");
+          })();
     projected.set(key, {
       id: key,
       creator: target?.creator ?? "",
-      rank: target?.rank ?? "",
+      rank:
+        target?.rank ??
+        (kind === "run" ? (combined[0]?.suit ?? "") : (naturals[0]?.rank ?? "")),
       bonus: 0,
       cards: combined,
       kind,

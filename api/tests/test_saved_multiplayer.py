@@ -261,3 +261,55 @@ def test_leaving_between_games_preserves_the_result_and_new_game_omits_the_depar
     assert not any(p["id"] == finished["viewerId"] for p in next_game["players"])
     with app.app_context():
         assert MatchResult.query.count() == 1
+
+
+def test_last_unready_human_conceding_during_round_over_advances_all_human_game(app):
+    members, room = online_group(app, 3, "individual")
+    code = room["code"]
+    set_phase(app, members, code, "round_over", actor=1, dealer=0)
+    assert move(*members[0], view(members[0], code), "next_round").status_code == 200
+    assert move(*members[1], view(members[1], code), "next_round").status_code == 200
+    assert view(members[0], code)["phase"] == "round_over"
+    concede(members[2], code)
+    advanced = view(members[0], code)
+    assert advanced["phase"] == "choose" and advanced["round"] == 2
+    assert len(advanced["players"]) == 2 and advanced["decks"] == 3
+    assert not any(p["bot"] for p in advanced["players"])
+    with app.app_context():
+        engine.assert_conservation(db.session.get(Room, code).payload["game"])
+
+
+def test_last_unready_partner_conceding_during_round_over_advances_immediately(app):
+    members, room = online_group(app, 4, "partnership")
+    code = room["code"]
+    set_phase(app, members, code, "round_over", actor=1, dealer=0)
+    for seat in (0, 1, 2):
+        assert move(*members[seat], view(members[seat], code), "next_round").status_code == 200
+    assert view(members[0], code)["phase"] == "round_over"
+    concede(members[3], code)
+    advanced = view(members[0], code)
+    assert advanced["phase"] == "choose" and advanced["round"] == 2
+    assert advanced["players"][3]["bot"]
+    with app.app_context():
+        engine.assert_conservation(db.session.get(Room, code).payload["game"])
+
+
+def test_last_unready_human_account_deletion_during_round_over_advances_game(app):
+    import uuid
+    members, room = online_group(app, 3, "individual")
+    code = room["code"]
+    set_phase(app, members, code, "round_over", actor=1, dealer=0)
+    assert move(*members[0], view(members[0], code), "next_round").status_code == 200
+    assert move(*members[1], view(members[1], code), "next_round").status_code == 200
+    assert view(members[0], code)["phase"] == "round_over"
+    auth = {"X-Cards-Service": "accounts", "Authorization": "Bearer " + app.config["GAME_ACCOUNT_TOKENS"]["handandfoot"]}
+    payload = {"user_id": 3, "request_id": uuid.uuid4().hex}
+    response = members[0][0].post("/_internal/games/v1/handandfoot/delete-user", headers=auth, json=payload)
+    assert response.status_code == 200 and response.json["deleted"] is True
+    advanced = view(members[0], code)
+    assert advanced["phase"] == "choose" and advanced["round"] == 2
+    assert len(advanced["players"]) == 2 and advanced["decks"] == 3
+    with app.app_context():
+        data = db.session.get(Room, code).payload
+        assert "account:3" not in str(data)
+        engine.assert_conservation(data["game"])
