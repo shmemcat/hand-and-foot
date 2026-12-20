@@ -1,6 +1,6 @@
 import { act, render } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
-import { AnimatedNumber } from "./ScoringReview";
+import { AnimatedNumber } from "./AnimatedNumber";
 
 it.each([
   [0, 1000],

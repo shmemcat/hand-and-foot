@@ -28,4 +28,11 @@ it("renders Font Awesome SVG icons with visible overflow so overhang is not clip
   expect(
     profileView.container.querySelector("svg")?.getAttribute("overflow"),
   ).toBe("visible");
+
+  const { PROFILE_ICONS } = await import("../lib/profileIcons");
+  const { profileIcons } = await import("../lib/profileIconData");
+  for (const key of ["seal", "unicorn"] as const) {
+    expect(PROFILE_ICONS.some((icon) => icon.key === key)).toBe(true);
+    expect(profileIcons[key]?.paths.length).toBeGreaterThan(0);
+  }
 });

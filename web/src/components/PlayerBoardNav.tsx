@@ -2,7 +2,7 @@ import type { CSSProperties } from "react";
 import { Fragment } from "react";
 import type { Player, Side } from "../types";
 import { ProfileIcon } from "./ProfileIcon";
-import { AnimatedNumber } from "./ScoringReview";
+import { AnimatedNumber } from "./AnimatedNumber";
 import { DealerGlyph } from "./DealerGlyph";
 
 export function PlayerBoardNav({

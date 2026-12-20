@@ -33,5 +33,4 @@ def depart(data, player, reason="left"):
         else:
             engine.remove_side(game, player["team"])
             data["capacity"] = len(game["players"])
-    data["inactivity"] = {}
     data["token"] = engine.uid()

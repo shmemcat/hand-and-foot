@@ -597,8 +597,9 @@ export function Room() {
     setDrafts([]);
     setSelected([]);
     void refresh();
+    let socketLive = false;
     const poll = window.setInterval(() => {
-      void refresh();
+      if (!socketLive) void refresh();
     }, 3000);
     let disposed = false;
     let reconnectTimer: number | undefined;
@@ -627,14 +628,17 @@ export function Room() {
         window.clearTimeout(reconnectTimer);
         reconnectTimer = undefined;
       }
+      socketLive = true;
       setConnection("live");
       socket.emit("handandfoot:subscribe", { code });
       void refresh();
     });
     socket.on("disconnect", () => {
+      socketLive = false;
       setConnection("polling");
     });
     socket.on("connect_error", () => {
+      socketLive = false;
       setConnection("polling");
       forceRefreshCsrf = true;
       invalidateGameSession();

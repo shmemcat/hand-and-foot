@@ -3846,3 +3846,47 @@ it("renders other human players' profile icons on the round score sheet", async 
     expect(paths).toContain(profileIcons.cat.paths[0]);
   });
 });
+
+it("pauses the 3-second fallback poll while Socket.IO is connected and resumes on disconnect", async () => {
+  vi.useFakeTimers();
+  const handlers: Record<string, () => void> = {};
+  const fakeSocket = {
+    on: vi.fn((event: string, cb: () => void) => {
+      handlers[event] = cb;
+    }),
+    emit: vi.fn(),
+    disconnect: vi.fn(),
+    connect: vi.fn(),
+    active: true,
+  };
+  ioMock.mockReturnValueOnce(fakeSocket);
+  vi.mocked(getRoom).mockClear();
+  vi.mocked(getRoom).mockResolvedValue(fixture());
+  await act(async () => openRoom());
+  expect(getRoom).toHaveBeenCalledTimes(1);
+
+  // Before connect, fallback polling runs every 3 seconds.
+  await act(async () => {
+    vi.advanceTimersByTime(3000);
+  });
+  expect(getRoom).toHaveBeenCalledTimes(2);
+
+  // On connect, one immediate sync runs and 3-second fallback polls pause.
+  await act(async () => {
+    handlers["connect"]?.();
+  });
+  expect(getRoom).toHaveBeenCalledTimes(3);
+  await act(async () => {
+    vi.advanceTimersByTime(9000);
+  });
+  expect(getRoom).toHaveBeenCalledTimes(3);
+
+  // On disconnect, fallback polling resumes.
+  await act(async () => {
+    handlers["disconnect"]?.();
+  });
+  await act(async () => {
+    vi.advanceTimersByTime(3000);
+  });
+  expect(getRoom).toHaveBeenCalledTimes(4);
+});

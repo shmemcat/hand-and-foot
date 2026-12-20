@@ -2,7 +2,7 @@ import { useId, useState, type ReactNode } from "react";
 import type { Snapshot } from "../types";
 import { Book, Icon } from "./Icons";
 import { ProfileIcon } from "./ProfileIcon";
-import { AnimatedNumber } from "./ScoringReview";
+import { AnimatedNumber } from "./AnimatedNumber";
 import "../round-score-sheet.css";
 
 const number = (value: number) => value.toLocaleString();

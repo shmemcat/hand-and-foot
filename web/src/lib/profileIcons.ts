@@ -196,6 +196,11 @@ export const PROFILE_ICONS = [
     category: "Animals",
   },
   {
+    key: "unicorn",
+    label: "Unicorn",
+    category: "Animals",
+  },
+  {
     key: "whale",
     label: "Whale",
     category: "Animals",
@@ -1003,6 +1008,11 @@ export const PROFILE_ICONS = [
   {
     key: "om",
     label: "Om",
+    category: "Symbols",
+  },
+  {
+    key: "seal",
+    label: "Seal",
     category: "Symbols",
   },
 ] as const;

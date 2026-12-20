@@ -1,4 +1,5 @@
 """Single-worker room host with atomic state/receipt persistence and private views."""
+from collections import defaultdict, deque
 import copy
 import hashlib
 import json
@@ -8,10 +9,12 @@ import re
 import secrets
 import threading
 import time
+from urllib.parse import urlsplit
 from flask import Flask, jsonify, request, session
 from flask_socketio import SocketIO, join_room, leave_room
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
+from werkzeug.middleware.proxy_fix import ProxyFix
 from . import bots, engine, scoring, lobby
 from .lifecycle import depart, players
 from .models import AchievementUnlock, DeletedAccount, MatchResult, Receipt, Room, db
@@ -22,18 +25,16 @@ from .achievement_events import GAMEPLAY_ACHIEVEMENTS
 from .schema import REVISION, schema_ready, upgrade_schema
 from .work_queue import bot_seat as pending_bot_seat, needs_work, round_ready
 from .storage_cleanup import CLEANUP_INTERVAL_SECONDS, cleanup_closed_games, mark_terminal
-from .game_limits import check_creation, ensure_capacity, open_games
+from .game_limits import GameLimit, check_creation, ensure_capacity, open_games
 
 ROOT = "/api/hand-and-foot"
 NAMESPACE = "/hand-and-foot"
 LOBBY_RECONNECT_SECONDS = 120
+LAST_SEEN_WRITE_INTERVAL = 30.0
+SOCKET_RATE_LIMIT = 100
+SOCKET_RATE_WINDOW = 10.0
+HTTP_MUTATION_WINDOW = 60.0
 BOT_NAMES = ("Emily", "Nelson", "Maddie", "Tim", "Mary", "John", "Ariel", "Brad", "Kelly", "Sam")
-
-
-class TableInProgress(ValueError):
-    def __init__(self, code):
-        super().__init__("Continue or leave your current table before starting another.")
-        self.code = code
 
 
 class SeatRemoved(PermissionError):
@@ -61,7 +62,9 @@ def create_app(config=None):
         SESSION_COOKIE_NAME="handandfoot_session", SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=os.environ.get("HANDANDFOOT_SECURE_COOKIE") == "1",
         MAX_CONTENT_LENGTH=32768, START_WORKER=True, BOT_INTERVAL=1.5,
-        ALLOWED_ORIGINS=[value.strip() for value in os.environ.get("CORS_ORIGINS", "http://127.0.0.1:3004,http://localhost:3004,https://cards.shmem.dev").split(",") if value.strip()],
+        TRUSTED_PROXY_HOPS=int(os.environ.get("TRUSTED_PROXY_HOPS", "0")),
+        HTTP_MUTATION_RATE_LIMIT=240,
+        ALLOWED_ORIGINS=[value.strip() for value in os.environ.get("CORS_ORIGINS", "http://127.0.0.1:3004,http://localhost:3004,http://127.0.0.1:3000,http://localhost:3000,https://cards.shmem.dev").split(",") if value.strip()],
         CARDS_ACCOUNTS_URL=os.environ.get("CARDS_ACCOUNTS_URL", ""),
         CARDS_SERVICE_ID=os.environ.get("CARDS_SERVICE_ID", "handandfoot-game"),
         CARDS_SERVICE_TOKEN=os.environ.get("CARDS_SERVICE_TOKEN", ""),
@@ -74,6 +77,21 @@ def create_app(config=None):
         SOURCE_REVISION=os.environ.get("HANDANDFOOT_SOURCE_REVISION", "unknown"),
     )
     app.config.update(config or {})
+    if not (config and "CARDS_COOKIE_SECURE" in config):
+        public_https = app.config["CARDS_PUBLIC_URL"].startswith("https://")
+        app.config["CARDS_COOKIE_SECURE"] = (
+            os.environ.get("HANDANDFOOT_SECURE_COOKIE") == "1"
+            or (public_https and (not app.testing or (config and "CARDS_PUBLIC_URL" in config) or "CARDS_PUBLIC_URL" in os.environ))
+        )
+    if not (config and "ALLOWED_ORIGINS" in config) and "CORS_ORIGINS" not in os.environ:
+        parsed_public = urlsplit(app.config["CARDS_PUBLIC_URL"])
+        if parsed_public.scheme in ("http", "https") and parsed_public.netloc:
+            public_origin = f"{parsed_public.scheme}://{parsed_public.netloc}"
+            if public_origin not in app.config["ALLOWED_ORIGINS"]:
+                app.config["ALLOWED_ORIGINS"] = [*app.config["ALLOWED_ORIGINS"], public_origin]
+    hops = app.config["TRUSTED_PROXY_HOPS"]
+    if type(hops) is not int or not 0 <= hops <= 3:
+        raise ValueError("TRUSTED_PROXY_HOPS must be between 0 and 3.")
     database_url = make_url(app.config["SQLALCHEMY_DATABASE_URI"])
     if database_url.drivername == "postgresql":
         database_url = database_url.set(drivername="postgresql+psycopg2")
@@ -84,6 +102,8 @@ def create_app(config=None):
     socketio = SocketIO(app, path="/hand-and-foot/socket.io", async_mode="threading",
                         cors_allowed_origins=app.config["ALLOWED_ORIGINS"], manage_session=False,
                         max_http_buffer_size=32768)
+    if hops:
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=hops)
     app.extensions["socketio"] = socketio
     pending_work = app.extensions["handandfoot_work"] = set()
     lock = threading.RLock()
@@ -96,6 +116,8 @@ def create_app(config=None):
         raise ValueError("Shared accounts require a separate strong Hand & Foot deletion callback token.")
     app.extensions["accounts"] = accounts
     socket_actors = {}
+    socket_limits = defaultdict(deque)
+    http_limits = defaultdict(deque)
     subscriptions = {}
     spectator_rooms = {}
     empty_lobbies = {}
@@ -164,15 +186,15 @@ def create_app(config=None):
         current = f"account:{user.id}" if user else None
         with lock:
             key = actor()
-            if current and (previous != current or session.get("guest_claim_pending")) and session.get("guest"):
-                session["guest_claim_pending"] = False
+            if current and previous != current and session.get("guest"):
                 # Only signed browser-owned waiting seats transfer. Played guest
                 # games and their results never become account results.
-                for row in Room.query.all():
-                    data = copy.deepcopy(row.payload)
-                    if data["status"] != "lobby":
+                guest_key = session["guest"]
+                for row in Room.query.filter(Room.payload["status"].as_string() == "lobby").all():
+                    if not any(p.get("key") == guest_key for p in row.payload.get("players", [])):
                         continue
-                    guest = next((p for p in data["players"] if p.get("key") == session["guest"]), None)
+                    data = copy.deepcopy(row.payload)
+                    guest = next((p for p in data["players"] if p.get("key") == guest_key), None)
                     if not guest:
                         continue
                     existing = next((p for p in data["players"] if p.get("key") == key), None)
@@ -192,13 +214,11 @@ def create_app(config=None):
                     save(row, data)
                     announce(row.code, data["revision"])
                     for sid, principal in list(socket_actors.items()):
-                        if principal == session["guest"]:
+                        if principal == guest_key:
                             socket_actors.pop(sid, None)
                             socketio.server.disconnect(sid, namespace=NAMESPACE)
             if previous != current:
                 session["account_owner"] = current
-            if not current:
-                session.pop("guest_claim_pending", None)
         return key
 
     @app.before_request
@@ -210,9 +230,49 @@ def create_app(config=None):
         user = request.environ.get("handandfoot.user")
         return user.username if user else clean_name(value)
 
+    def check_http_rate_limit():
+        if not app.config.get("RATE_LIMIT_ENABLED", not app.testing):
+            return
+        limit = app.config.get("HTTP_MUTATION_RATE_LIMIT", 240)
+        now = time.monotonic()
+        client_ip = request.remote_addr or "unknown"
+        with lock:
+            if len(http_limits) > 2048:
+                cutoff = now - HTTP_MUTATION_WINDOW
+                for addr in list(http_limits):
+                    q = http_limits[addr]
+                    while q and q[0] < cutoff:
+                        q.popleft()
+                    if not q:
+                        del http_limits[addr]
+            queue = http_limits[client_ip]
+            cutoff = now - HTTP_MUTATION_WINDOW
+            while queue and queue[0] < cutoff:
+                queue.popleft()
+            if len(queue) >= limit:
+                raise GameLimit("Please slow down and try again.", "RATE_LIMITED", 429)
+            queue.append(now)
+
+    def socket_guard(sid):
+        now = time.monotonic()
+        cutoff = now - SOCKET_RATE_WINDOW
+        with lock:
+            queue = socket_limits[sid]
+            while queue and queue[0] < cutoff:
+                queue.popleft()
+            if len(queue) >= SOCKET_RATE_LIMIT:
+                return False
+            queue.append(now)
+            return True
+
     def guard(token=None):
+        if token is None:
+            check_http_rate_limit()
         origin = request.headers.get("Origin")
-        if origin and origin not in app.config["ALLOWED_ORIGINS"]:
+        if origin is not None:
+            if origin not in app.config["ALLOWED_ORIGINS"]:
+                raise PermissionError("This request did not come from the game site.")
+        elif token is None and not app.testing:
             raise PermissionError("This request did not come from the game site.")
         supplied = request.headers.get("X-Handandfoot-CSRF") if token is None else token
         expected = session.get("csrf")
@@ -235,9 +295,7 @@ def create_app(config=None):
 
     def active_table(data, key):
         return (data["status"] != "closed" and bool(data.get("game")) and data["game"]["phase"] != "finished" and not data.get("developmentFixture")
-                and any(p.get("key") == key for p in players(data))
-                and not (data["playMode"] == "practice" and data.get("game", {})
-                         and data["game"]["phase"] == "finished"))
+                and any(p.get("key") == key for p in players(data)))
 
     def member(data, key):
         player = next((p for p in players(data) if p.get("key") == key), None)
@@ -279,7 +337,7 @@ def create_app(config=None):
                         lobbyFillBots=data.get("lobbyFillBots", True),
                         lobbySeats=[next((by_id[p["id"]] for p in data["players"] if p["lobbySeat"] == seat), None) for seat in range(data["capacity"])],
                         waitingPlayers=[by_id[p["id"]] for p in data["players"] if p["lobbySeat"] is None],
-                        sides=[], phase="lobby", token=data["token"], decks=data["capacity"] + 1,
+                        sides=[], phase="lobby", token=data["token"], decks=data["capacity"] + 1, drawCount=2,
                         round=0, actorId=None, dealerId=None, hand=[], footPreview=None, footTop=None, discard=None, discardCount=0,
                         stockCount=0, history=[], winners=[], scoring=None, message="Invite your friends to the table.", ruleset=FAMILY.id)
         return base
@@ -398,11 +456,6 @@ def create_app(config=None):
         db.session.rollback()
         return jsonify(error="Shared accounts are temporarily unavailable. Please try again.", code="ACCOUNTS_UNAVAILABLE"), 503
 
-    @app.errorhandler(TableInProgress)
-    def table_in_progress(error):
-        db.session.rollback()
-        return jsonify(error=str(error), code="TABLE_IN_PROGRESS", activeCode=error.code), 409
-
     @app.after_request
     def private_response(response):
         response.headers["Cache-Control"] = "no-store"
@@ -494,7 +547,7 @@ def create_app(config=None):
         key = actor()
         recent = []
         with lock:
-            for row in Room.query.order_by(Room.updated_at.desc(), Room.code).yield_per(200):
+            for row in Room.query.filter(Room.payload["status"].as_string() == "playing").order_by(Room.updated_at.desc(), Room.code).yield_per(200):
                 data = row.payload
                 game = data.get("game")
                 if not active_table(data, key):
@@ -508,31 +561,63 @@ def create_app(config=None):
                     "yourTurn": bool(game and game["phase"] in ("draw", "play") and game["players"][game["actor"]].get("key") == key)})
         return jsonify(rooms=recent)
 
+    def has_pending_records(payload):
+        game = payload.get("game")
+        if not game or payload.get("developmentFixture"):
+            return False
+        if (game["phase"] == "finished" and not game.get("endedByConcession")
+                and db.session.get(MatchResult, game["matchId"]) is None):
+            return True
+        achievements = game.get("playerAchievements")
+        if not achievements:
+            return False
+        for p in game["players"]:
+            key = p.get("key")
+            if not isinstance(key, str) or not re.fullmatch(r"account:([1-9][0-9]{0,18})", key):
+                continue
+            uid = int(key.split(":")[1])
+            if db.session.get(DeletedAccount, uid):
+                continue
+            for ach_id in achievements.get(p["id"], []):
+                if ach_id in GAMEPLAY_ACHIEVEMENTS and db.session.get(AchievementUnlock, (uid, ach_id)) is None:
+                    return True
+        return False
+
     @app.get(ROOT + "/rooms/<code>")
     def get_room(code):
         with lock:
             row = room_for(code)
-            data = copy.deepcopy(row.payload)
-            if can_spectate(data, actor()):
-                return jsonify(projection(data, actor()))
-            player = member(data, actor())
-            if data.get("_storage_pruned"):
-                return jsonify(projection(data, actor()))
+            payload = row.payload
+            key = actor()
+            if can_spectate(payload, key):
+                return jsonify(projection(payload, key))
+            player = member(payload, key)
+            if payload.get("_storage_pruned"):
+                return jsonify(projection(payload, key))
             user = request.environ.get("handandfoot.user")
             card_back = user.handandfoot_card_back if user else "single-leaves"
             appearance_changed = player.get("cardBack", "single-leaves") != card_back
-            for person in [*data["players"], *players(data)]:
-                if person["id"] == player["id"]:
-                    person["cardBack"] = card_back
-            player["lastSeen"] = time.time()
-            if not data.get("game") and utc_offset() is not None:
-                player["utcOffsetMinutes"] = utc_offset()
-            if data["playMode"] == "practice" and player.get("away"):
-                player.update(away=False, bot=False)
-            save(row, data, changed=appearance_changed)
-            if appearance_changed:
-                announce(code, data["revision"])
-            return jsonify(projection(data, actor()))
+            offset = utc_offset() if not payload.get("game") else None
+            offset_changed = offset is not None and player.get("utcOffsetMinutes") != offset
+            practice_resumed = payload["playMode"] == "practice" and bool(player.get("away"))
+            now = time.time()
+            stale_seen = now - (player.get("lastSeen") or 0) >= LAST_SEEN_WRITE_INTERVAL
+            if appearance_changed or offset_changed or practice_resumed or stale_seen or has_pending_records(payload):
+                data = copy.deepcopy(payload)
+                current_player = member(data, key)
+                for person in [*data["players"], *players(data)]:
+                    if person["id"] == current_player["id"]:
+                        person["cardBack"] = card_back
+                current_player["lastSeen"] = now
+                if offset_changed:
+                    current_player["utcOffsetMinutes"] = offset
+                if practice_resumed:
+                    current_player.update(away=False, bot=False)
+                save(row, data, changed=appearance_changed)
+                if appearance_changed:
+                    announce(code, data["revision"])
+                return jsonify(projection(data, key))
+            return jsonify(projection(payload, key))
 
     @app.post(ROOT + "/rooms/<code>/commands")
     def command(code):
@@ -558,7 +643,7 @@ def create_app(config=None):
                     return jsonify(left=True)
                 return jsonify(projection(data, actor()))
             player = member(data, actor())
-            expected = projection(data, actor())["token"]
+            expected = engine.expected_token(data["game"], player["id"]) if data.get("game") else data["token"]
             if values.get("token") != expected or type(values.get("revision")) is not int or values["revision"] > data["revision"]:
                 return jsonify(error="The table has moved on. Your cards are safe; refresh the view and try again.", code="STALE_STATE"), 409
             action = values.get("type")
@@ -730,6 +815,7 @@ def create_app(config=None):
     def socket_disconnect(reason=None):
         with lock:
             socket_actors.pop(request.sid, None)
+            socket_limits.pop(request.sid, None)
             unsubscribe(request.sid)
 
     def presence(code, pid, away):
@@ -794,6 +880,8 @@ def create_app(config=None):
     @socketio.on("handandfoot:subscribe", namespace=NAMESPACE)
     def subscribe(values):
         try:
+            if not socket_guard(request.sid):
+                return {"error": "Please slow down and try again.", "code": "RATE_LIMITED"}
             key = resolve_identity()
             if socket_actors.get(request.sid) != key:
                 raise PermissionError("Reconnect after your account changes.")

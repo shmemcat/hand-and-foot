@@ -1,5 +1,5 @@
 import { Card } from "./Card";
-import { AnimatedNumber } from "./ScoringReview";
+import { AnimatedNumber } from "./AnimatedNumber";
 import { scoringHeldCards, type ScoreBeat } from "../lib/scoringSequence";
 import "../scoring-motion.css";
 

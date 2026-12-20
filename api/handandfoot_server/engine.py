@@ -438,6 +438,42 @@ def assert_conservation(game):
         raise AssertionError("Every physical card must belong to exactly one zone.")
 
 
+def _needs_book_covers(game):
+    if game["phase"] not in ("play", "draw"):
+        return False
+    cards = game["cards"]
+    red_suits = {"hearts", "diamonds"}
+    for side in game["sides"]:
+        for meld in side["melds"]:
+            if meld["kind"] == "set" and meld["complete"] and meld["cardIds"]:
+                top = cards[meld["cardIds"][-1]]
+                if top["rank"] != meld["rank"] or (top["suit"] in red_suits) != (not meld["dirty"]):
+                    return True
+    return False
+
+
+def expected_token(game, viewer_id):
+    if game["phase"] == "choose":
+        return f'{game["dealId"]}:choose:{viewer_id}'
+    if game["phase"] == "draw" and opening_pending(game):
+        return f'{game["dealId"]}:opening'
+    if turn_pending(game):
+        return f'{game["dealId"]}:turn:{game["turnPresentation"]["id"]}'
+    if game["phase"] in ("round_over", "finished"):
+        return f'{game["dealId"]}:ready'
+    if game["phase"] == "scoring":
+        viewer = next((p for p in game["players"] if p["id"] == viewer_id), None)
+        if viewer is None:
+            return ""
+        if any("redThreeDebt" not in review for review in game["scoring"]["sides"]):
+            from .scoring import upgrade_pending_reviews
+            upgraded = copy.deepcopy(game)
+            upgrade_pending_reviews(upgraded)
+            return f'{upgraded["dealId"]}:scoring:{viewer["team"]}:{upgraded["scoring"]["sides"][viewer["team"]]["revision"]}'
+        return f'{game["dealId"]}:scoring:{viewer["team"]}:{game["scoring"]["sides"][viewer["team"]]["revision"]}'
+    return game["token"]
+
+
 def project(game, viewer_id):
     """Keep hands private during play and reveal all remaining cards at round end."""
     # Project upgraded decision tokens without rewriting saved reviews on reads.
@@ -446,8 +482,15 @@ def project(game, viewer_id):
         game = copy.deepcopy(game)
         upgrade_pending_reviews(game)
     # Older saved tables receive the same cover arrangement as their next move.
-    if game["phase"] in ("play", "draw"):
-        game = copy.deepcopy(game)
+    if _needs_book_covers(game):
+        game = {
+            **game,
+            "stock": game["stock"][:],
+            "sides": [
+                {**side, "melds": [{**meld, "cardIds": meld["cardIds"][:]} for meld in side["melds"]]}
+                for side in game["sides"]
+            ],
+        }
         arrange_book_covers(game)
     viewer = next((p for p in game["players"] if p["id"] == viewer_id), None)
     spectating = viewer is None
@@ -488,7 +531,7 @@ def project(game, viewer_id):
         "pickupDrawPending": bool(game.get("pickupDrawPending")),
         # Unlike the command token, this stays stable through every move in a turn.
         "turnId": game.get("turnId", game["dealId"]),
-        "round": game["round"], "targetScore": game["targetScore"], "phase": game["phase"], "token": "" if spectating else (f'{game["dealId"]}:choose:{viewer_id}' if game["phase"] == "choose" else f'{game["dealId"]}:opening' if game["phase"] == "draw" and opening_pending(game) else f'{game["dealId"]}:turn:{game["turnPresentation"]["id"]}' if turn_pending(game) else f'{game["dealId"]}:ready' if game["phase"] in ("round_over", "finished") else f'{game["dealId"]}:scoring:{viewer["team"]}:{game["scoring"]["sides"][viewer["team"]]["revision"]}' if game["phase"] == "scoring" else game["token"]),
+        "round": game["round"], "targetScore": game["targetScore"], "phase": game["phase"], "token": "" if spectating else expected_token(game, viewer_id),
         "opening": {"id": game["dealId"], "ready": game.get("openingReady", []), "complete": not opening_pending(game)} if "openingReady" in game else None,
         "turnPresentation": {**copy.deepcopy(game["turnPresentation"]), "complete": not turn_pending(game)} if game.get("turnPresentation") else None,
         "actorId": game["players"][game["actor"]]["id"],

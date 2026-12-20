@@ -82,7 +82,7 @@ def register_cleanup(app, lock, announce, disconnect_principal=None):
                         if not any(p["id"] == data["hostId"] and p.get("key") for p in roster):
                             data["hostId"] = next((p["id"] for p in roster if p.get("key")), "")
                         if not any(p.get("key") for p in roster):
-                            data.update(status="closed", closedReason="empty", inactivity={})
+                            data.update(status="closed", closedReason="empty")
                         if data.get("game"):
                             for side in data["game"]["sides"]:
                                 side["name"] = " & ".join(p["name"] for p in roster if p["team"] == side["id"])
