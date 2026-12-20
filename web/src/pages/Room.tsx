@@ -13,6 +13,7 @@ import { io, type Socket } from "socket.io-client";
 import {
   command,
   getRoom,
+  invalidateGameSession,
   request,
   socketCredentials,
   GameApiError,
@@ -158,7 +159,7 @@ export function Room() {
   const [follow, setFollow] = useState(true);
   // Keep the browsed board through this turn's updates, then resume following.
   const browsingTurn = useRef<string | null>(null);
-  const [viewed, setViewed] = useState(0);
+  const [viewedState, setViewed] = useState(0);
   const [viewedHandPlayerId, setViewedHandPlayerId] = useState<string | null>(
     null,
   );
@@ -190,6 +191,15 @@ export function Room() {
   }, []);
   const opening = useGameOpening(roomSnapshot, accept);
   const incomingSnapshot = opening.snapshot;
+  const incomingSideCount = incomingSnapshot?.sides.length ?? 0;
+  const viewed =
+    incomingSideCount > 0
+      ? Math.min(Math.max(viewedState, 0), incomingSideCount - 1)
+      : 0;
+  useEffect(() => {
+    if (incomingSideCount > 0 && viewedState >= incomingSideCount)
+      setViewed(incomingSideCount - 1);
+  }, [incomingSideCount, viewedState]);
   const incomingHandOwner = handOwner(
     incomingSnapshot,
     viewed,
@@ -590,40 +600,60 @@ export function Room() {
     const poll = window.setInterval(() => {
       void refresh();
     }, 3000);
-    let socket: Socket | undefined;
     let disposed = false;
-    void socketCredentials()
-      .then((auth) => {
-        if (disposed) return;
-        socket = io("/hand-and-foot", {
-          path: "/hand-and-foot/socket.io",
-          auth,
-          transports: ["websocket", "polling"],
-        });
-        roomSocket.current = socket;
-        socket.on("connect", () => {
-          setConnection("live");
-          socket?.emit("handandfoot:subscribe", { code });
-          void refresh();
-        });
-        socket.on("disconnect", () => {
-          setConnection("polling");
-        });
-        socket.on("connect_error", () => {
-          setConnection("polling");
-        });
-        socket.on("handandfoot:updated", () => {
-          void refresh();
-        });
-      })
-      .catch(() => {
-        setConnection("polling");
-      });
+    let reconnectTimer: number | undefined;
+    let forceRefreshCsrf = false;
+    const socket: Socket = io("/hand-and-foot", {
+      path: "/hand-and-foot/socket.io",
+      auth: (done) => {
+        const refreshCsrf = forceRefreshCsrf;
+        forceRefreshCsrf = false;
+        void socketCredentials(refreshCsrf)
+          .then((credentials) => {
+            if (!disposed) done(credentials);
+          })
+          .catch(() => {
+            if (!disposed) {
+              setConnection("polling");
+              done({});
+            }
+          });
+      },
+      transports: ["websocket", "polling"],
+    });
+    roomSocket.current = socket;
+    socket.on("connect", () => {
+      if (reconnectTimer !== undefined) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = undefined;
+      }
+      setConnection("live");
+      socket.emit("handandfoot:subscribe", { code });
+      void refresh();
+    });
+    socket.on("disconnect", () => {
+      setConnection("polling");
+    });
+    socket.on("connect_error", () => {
+      setConnection("polling");
+      forceRefreshCsrf = true;
+      invalidateGameSession();
+      if (!disposed && !socket.active && reconnectTimer === undefined) {
+        reconnectTimer = window.setTimeout(() => {
+          reconnectTimer = undefined;
+          if (!disposed) socket.connect?.();
+        }, 2000);
+      }
+    });
+    socket.on("handandfoot:updated", () => {
+      void refresh();
+    });
     return () => {
       disposed = true;
       live.current = false;
       window.clearInterval(poll);
-      socket?.disconnect();
+      if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer);
+      socket.disconnect();
       roomSocket.current = undefined;
     };
   }, [code, refresh, authLoading]);
@@ -802,6 +832,8 @@ export function Room() {
         sound.play("select");
     } catch (error) {
       if (type === "draw" || type === "red_three") drawMotion.cancel();
+      if (type === "score_auto" || type === "score_confirm")
+        settlingScore.current = "";
       setLeavingScores(false);
       setError((error as Error).message);
       void refresh();
@@ -881,9 +913,12 @@ export function Room() {
     boardSweepDirection.current = delta;
     handNavigation.current += 1;
     setViewedHandPlayerId(null);
-    setViewed(
-      (old) => (old + delta + snapshot.sides.length) % snapshot.sides.length,
-    );
+    setViewed((old) => {
+      const count = snapshot.sides.length;
+      if (!count) return 0;
+      const clamped = Math.min(Math.max(old, 0), count - 1);
+      return (clamped + delta + count) % count;
+    });
     pauseFollowForBrowsing();
   }
   function viewBoard(id: number) {
@@ -2127,7 +2162,10 @@ export function Room() {
                     <button
                       className="icon-button"
                       aria-label="Dismiss message"
-                      onClick={() => setError("")}
+                      onClick={() => {
+                        settlingScore.current = "";
+                        setError("");
+                      }}
                     >
                       <Icon name="close" />
                     </button>

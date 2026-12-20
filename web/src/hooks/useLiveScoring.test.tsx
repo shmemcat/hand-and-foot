@@ -718,3 +718,19 @@ it("gathers every private foot face before permitting settlement and resets next
   expect(view.result.current.enabled).toBe(false);
   expect(view.result.current.beat).toBeUndefined();
 });
+it("keeps spectators out of live-scoring during the scoring phase", () => {
+  const source: Snapshot = {
+    ...round(),
+    spectating: true,
+    viewerId: "",
+    scoring: null,
+    hand: [],
+    scoringHand: null,
+    scoringFoot: null,
+  };
+  const view = renderHook(() => useLiveScoring(source, true, false));
+  expect(view.result.current.enabled).toBe(false);
+  expect(view.result.current.active).toBe(false);
+  expect(view.result.current.done).toBe(false);
+  expect(view.result.current.beat).toBeUndefined();
+});

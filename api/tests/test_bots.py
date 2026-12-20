@@ -500,6 +500,52 @@ def test_hard_never_discards_a_two_over_non_wilds_even_with_large_hand_or_urgent
     assert bots.decide(view(game), "hard")["cardId"] == five[0]
 
 
+def test_hard_avoids_feeding_joker_or_high_card_to_urgent_or_imminent_opponent():
+    # Imminent end: next opponent has 1 card in foot AND an open pile that can pick up a Joker.
+    game = rig()
+    game["sides"][1]["opened"] = True
+    book(game, "A", team=1)
+    book(game, "K", team=1, dirty=True)
+    pile(game, "Q", 4, team=1)
+    game["players"][1].update(hand=take(game, "4"), inFoot=True)
+    joker, five = take(game, "Joker"), take(game, "5")
+    game["players"][0]["hand"] = joker + five
+    assert bots.decide(view(game), "hard")["cardId"] == five[0]
+
+    # Imminent end: next opponent has a 5-natural/2-wild dirty book that can legally accept a Joker.
+    game = rig()
+    game["sides"][1]["opened"] = True
+    book(game, "A", team=1)
+    pile(game, "K", 6, dirty=True, team=1)
+    game["players"][1].update(hand=take(game, "4"), inFoot=True)
+    joker, five = take(game, "Joker"), take(game, "5")
+    game["players"][0]["hand"] = joker + five
+    assert bots.decide(view(game), "hard")["cardId"] == five[0]
+
+    # Urgent end: next opponent has 2 cards in foot AND a visible Ace book; discard safe 4 over Ace.
+    game = rig()
+    game["sides"][1]["opened"] = True
+    book(game, "A", team=1)
+    book(game, "K", team=1, dirty=True)
+    game["players"][1].update(hand=take(game, "4", 2), inFoot=True)
+    ace, four = take(game, "A"), take(game, "4")
+    game["players"][0]["hand"] = ace + four
+    assert bots.decide(view(game), "hard")["cardId"] == four[0]
+
+
+def test_hard_pickup_does_not_award_foot_preserve_bonus_on_hand_emptying_pickup():
+    game = rig()
+    game["phase"] = "draw"
+    game["sides"][0]["opened"] = True
+    game["sides"][1]["score"] = 6000
+    book(game, "4")
+    game["players"][0]["inFoot"] = False
+    game["players"][0]["hand"] = take(game, "4")
+    game["discard"] = take(game, "4")
+    assert view(game)["drawCount"] == 3
+    assert bots.decide(view(game), "hard") == {"type": "draw"}
+
+
 @pytest.mark.parametrize("difficulty", bots.DIFFICULTIES)
 def test_all_levels_are_deterministic_private_and_do_not_mutate_the_view(difficulty):
     game = chosen(fresh())

@@ -116,6 +116,7 @@ export function useLiveScoring(
       : null;
   const eligible =
     enabled &&
+    !incoming?.spectating &&
     incoming?.status !== "closed" &&
     (incoming?.phase === "scoring" ||
       (roundReview && (origin?.scope === scope || Boolean(recovered))));

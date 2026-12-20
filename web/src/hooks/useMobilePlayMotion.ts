@@ -251,6 +251,16 @@ export function useMobilePlayMotion(
         if (!from || (!meld && !red && !discard) || !owner) continue;
         const kind = meld ? "meld" : red ? "red" : "discard";
         const id = meld?.id ?? (red ? `reds:${owner.team}` : "discard");
+        const teamReds = red
+          ? incoming.players
+              .filter((player) => player.team === owner.team)
+              .flatMap((player) => player.redThrees)
+          : [];
+        const oldTeamReds = red
+          ? old.snapshot.players
+              .filter((player) => player.team === owner.team)
+              .flatMap((player) => player.redThrees)
+          : [];
         let group = groups.find((item) => item.id === id);
         if (!group)
           groups.push(
@@ -260,16 +270,14 @@ export function useMobilePlayMotion(
               team: owner.team,
               moves: [],
               completes: red
-                ? owner.redThrees.length >= 3 &&
-                  (old.snapshot.players.find((player) => player.id === owner.id)
-                    ?.redThrees.length ?? 0) < 3
+                ? teamReds.length >= 3 && oldTeamReds.length < 3
                 : Boolean(
                     meld?.complete &&
                       !old.snapshot.sides
                         .flatMap((side) => side.melds)
                         .find((item) => item.id === id)?.complete,
                   ),
-              cards: meld?.cards ?? (red ? owner.redThrees : []),
+              cards: meld?.cards ?? (red ? teamReds : []),
             }),
           );
         group.moves.push({ card, from });

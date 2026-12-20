@@ -77,3 +77,24 @@ def test_creation_window_expires_and_is_separate_per_player(app):
         check_creation("account:another-player")
         app.extensions["game_creation_times"]["account:rate-test"] = [-1000]
         check_creation("account:rate-test")
+
+
+def test_rematch_enforces_creation_rate_limit(app):
+    import copy
+    from handandfoot_server.models import Room, db
+
+    http, headers = client(app)
+    first = create(http, headers, playMode="practice")
+    for _ in range(4):
+        create(http, headers, playMode="practice")
+    with app.app_context():
+        row = db.session.get(Room, first["code"])
+        data = copy.deepcopy(row.payload)
+        data["game"].update(phase="finished", winners=[0])
+        row.payload = data
+        db.session.commit()
+    finished = http.get(f'{ROOT}/rooms/{first["code"]}').json
+    blocked = move(http, headers, finished, "rematch")
+    assert blocked.status_code == 429
+    assert blocked.json["code"] == "CREATION_RATE_LIMIT"
+    assert blocked.headers["Retry-After"] == "60"

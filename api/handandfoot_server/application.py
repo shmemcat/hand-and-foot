@@ -356,11 +356,11 @@ def create_app(config=None):
         user = request.environ.get("handandfoot.user")
         return {"id": engine.uid(), "key": key, "accountId": owner, "profileIcon": user.profile_icon if user and owner == user.id else "user", "cardBack": user.handandfoot_card_back if user and owner == user.id else "single-leaves", "name": name, "bot": bot, "lastSeen": time.time(), "away": False, "utcOffsetMinutes": None if bot else utc_offset()}
 
-    def start(data, *, fill_bots=True):
+    def start(data, *, fill_bots=True, rematch=False):
         for person in players(data):
             if person.get("key"):
                 ensure_capacity(open_games(person["key"]), player=person["name"])
-        if data.get("game") and data["game"]["phase"] == "finished":
+        if rematch or (data.get("game") and data["game"]["phase"] == "finished"):
             check_creation(next(p["key"] for p in players(data) if p["id"] == data["hostId"]))
         validate_setup(data["scoringMode"], data["capacity"], data["playMode"])
         validate_target_score(data["targetScore"])
@@ -624,15 +624,22 @@ def create_app(config=None):
                 team_seats = {}
                 data["players"] = []
                 for i, p in enumerate(game["players"]):
-                    if not p.get("key") and not p["bot"]:
+                    if not p.get("key") and (not p["bot"] or p.get("conceded") or p["name"].endswith(" (bot)")):
                         continue
                     seat = i
                     if data["scoringMode"] == "partnership":
                         seat = p["team"] + team_seats.get(p["team"], 0) * side_count
                         team_seats[p["team"]] = team_seats.get(p["team"], 0) + 1
-                    data["players"].append({k: p[k] for k in ("id", "key", "name", "bot", "lastSeen", "away")} | {"accountId": p.get("accountId"), "lobbySeat": seat, "profileIcon": p.get("profileIcon", "user"), "cardBack": p.get("cardBack", "single-leaves"), "utcOffsetMinutes": p.get("utcOffsetMinutes"), "botDifficulty": p.get("botDifficulty", data.get("botDifficulty", bots.DEFAULT_DIFFICULTY))})
+                    data["players"].append({k: p[k] for k in ("id", "key", "name", "bot", "lastSeen", "away")} | {
+                        "accountId": None if p["bot"] else p.get("accountId"),
+                        "lobbySeat": seat,
+                        "profileIcon": "user" if p["bot"] else p.get("profileIcon", "user"),
+                        "cardBack": "single-leaves" if p["bot"] else p.get("cardBack", "single-leaves"),
+                        "utcOffsetMinutes": None if p["bot"] else p.get("utcOffsetMinutes"),
+                        "botDifficulty": data.get("botDifficulty", bots.DEFAULT_DIFFICULTY),
+                    })
                 data["game"] = None
-                start(data)
+                start(data, rematch=True)
             elif action == "leave":
                 depart(data, player)
             elif action == "concede":
@@ -837,16 +844,26 @@ def create_app(config=None):
                     if bot_seat is not None:
                         player = game["players"][bot_seat]
                         view = engine.project(game, player["id"]) | {"viewerId": player["id"]}
-                        if game["phase"] == "scoring":
-                            pile = scoring.auto_choice(game, player["team"])
-                            move = {"type": "score_pay", "pileId": pile} if pile else {"type": "score_confirm"}
-                        else:
-                            move = bots.decide(view, player.get("botDifficulty", data.get("botDifficulty", bots.DEFAULT_DIFFICULTY)))
                         try:
+                            if game["phase"] == "scoring":
+                                pile = scoring.auto_choice(game, player["team"])
+                                move = {"type": "score_pay", "pileId": pile} if pile else {"type": "score_confirm"}
+                            else:
+                                move = bots.decide(view, player.get("botDifficulty", data.get("botDifficulty", bots.DEFAULT_DIFFICULTY)))
                             data["game"] = engine.apply(game, bot_seat, move)
                             changed = True
                         except ValueError:
                             app.logger.exception("Bot move rejected in table %s", row.code)
+                            fallback = _bot_fallback_move(game, bot_seat)
+                            try:
+                                if fallback is None:
+                                    raise ValueError("No legal fallback move available.")
+                                data["game"] = engine.apply(game, bot_seat, fallback)
+                                changed = True
+                            except ValueError:
+                                app.logger.exception("Bot fallback rejected in table %s; pausing bot worker for room", row.code)
+                                pending_work.discard(code)
+                                continue
                     elif round_ready(game):
                         game["dealer"] = (game["dealer"] + 1) % len(game["players"])
                         engine.deal_round(game)
@@ -875,6 +892,28 @@ def create_app(config=None):
     from .game_limits import register_limits
     register_limits(app)
     return app
+
+
+def _bot_fallback_move(game, seat):
+    phase = game["phase"]
+    player = game["players"][seat]
+    if phase == "choose":
+        return {"type": "choose", "pile": 0}
+    if phase == "draw":
+        return {"type": "draw"}
+    if phase == "scoring":
+        return {"type": "score_auto"} if scoring.options(game, player["team"]) else {"type": "score_confirm"}
+    if phase == "play":
+        red = next((card_id for card_id in player["hand"] if game["cards"][card_id]["redThree"]), None)
+        if red is not None:
+            if game["stock"]:
+                return {"type": "red_three", "cardId": red, "expose": False}
+            if game["sides"][player["team"]]["opened"]:
+                return {"type": "red_three", "cardId": red, "expose": True}
+        discard = next((card_id for card_id in player["hand"] if not game["cards"][card_id]["redThree"]), None)
+        if discard is not None:
+            return {"type": "discard", "cardId": discard}
+    return None
 
 
 def clean_name(value):

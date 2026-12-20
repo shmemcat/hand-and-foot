@@ -151,3 +151,46 @@ def test_account_deletion_understands_compacted_room_rosters(tmp_path):
             p.get("accountId") == 1 or p.get("key") == "account:1"
             for p in data["players"]
         )
+
+
+def test_abandoned_unsubscribed_waiting_lobbies_expire_while_active_stay_open(app):
+    from handandfoot_server.storage_cleanup import ABANDONED_LOBBY_SECONDS
+
+    http, headers = client(app)
+    abandoned = create(http, headers, playMode="online")["code"]
+    connected = create(http, headers, playMode="online")["code"]
+    polled = create(http, headers, playMode="online")["code"]
+    now = time.time()
+    with app.app_context():
+        for code in (abandoned, connected, polled):
+            row = db.session.get(Room, code)
+            data = copy.deepcopy(row.payload)
+            for p in data["players"]:
+                p["lastSeen"] = now - ABANDONED_LOBBY_SECONDS - 10
+            row.payload = data
+            row.updated_at = now - ABANDONED_LOBBY_SECONDS - 10
+        # Simulate an active HTTP poll on `polled`.
+        polled_row = db.session.get(Room, polled)
+        polled_data = copy.deepcopy(polled_row.payload)
+        polled_data["players"][0]["lastSeen"] = now - 5
+        polled_row.payload = polled_data
+        polled_row.updated_at = now - 5
+        db.session.add(
+            Receipt(
+                code=abandoned,
+                action_id="lobby-cmd-1234",
+                principal="guest",
+                fingerprint="a" * 64,
+                revision=1,
+            )
+        )
+        db.session.commit()
+        subscriptions = {"sid-1": (connected, "host")}
+        result = cleanup_closed_games(subscriptions, now)
+        assert result == {"rooms_compacted": 1, "receipts_deleted": 1}
+        abandoned_payload = db.session.get(Room, abandoned).payload
+        assert abandoned_payload["status"] == "closed"
+        assert abandoned_payload["closedReason"] == "empty"
+        assert abandoned_payload["_storage_pruned"] is True
+        assert db.session.get(Room, connected).payload["status"] == "lobby"
+        assert db.session.get(Room, polled).payload["status"] == "lobby"

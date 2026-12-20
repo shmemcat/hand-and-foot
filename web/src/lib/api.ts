@@ -77,7 +77,8 @@ export const command = (
     type,
     ...payload,
   });
-export async function socketCredentials() {
+export async function socketCredentials(refresh = false) {
+  if (refresh) invalidateGameSession();
   await session();
   return { csrf };
 }

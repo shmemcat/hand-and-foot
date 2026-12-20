@@ -276,3 +276,77 @@ it("leaves red-three replacement to the draw animation instead of starting a dis
   expect(output.getAttribute("data-blocking")).toBe("false");
   expect(output.getAttribute("data-count")).toBe("2");
 });
+
+it("completes mobile red threes using the combined team total with a partner", () => {
+  function RedTable({ snapshot }: { snapshot: Snapshot }) {
+    const board = useRef<HTMLDivElement>(null);
+    const motion = useMobilePlayMotion(snapshot, board, true, false);
+    const view = motion.snapshot!;
+    const reds = view.players
+      .filter((player) => player.team === 0)
+      .flatMap((player) => player.redThrees);
+    return (
+      <main>
+        <div ref={board}>
+          <button className="hand-drawer-toggle">Your hand</button>
+          <div className="red-three-pile" data-red-three-team-id="0">
+            <div className="red-three-stack">
+              {reds.map((card) => (
+                <div data-card-id={card.id} key={card.id}>
+                  <Card card={card} />
+                </div>
+              ))}
+            </div>
+          </div>
+          {view.hand.map((card) => (
+            <div className="hand-card" data-card-id={card.id} key={card.id}>
+              <Card card={card} />
+            </div>
+          ))}
+          <output
+            data-active={motion.active}
+            data-open-red-teams={[...motion.openRedTeams].join(",")}
+            data-book-count={motion.bookFlight?.cards.length ?? 0}
+          />
+        </div>
+      </main>
+    );
+  }
+
+  const before = mobileTableFixture(2);
+  before.scoringMode = "partnership";
+  const partnerReds = [0, 1].map((i) => ({
+    id: `partner-red-${i}`,
+    rank: "3",
+    suit: i ? "diamonds" : "hearts",
+    value: -300,
+    wild: false,
+    redThree: true,
+  }));
+  const myRed = {
+    id: "my-red-3",
+    rank: "3",
+    suit: "hearts",
+    value: -300,
+    wild: false,
+    redThree: true,
+  };
+  before.players.push({
+    ...before.players[0],
+    id: "partner",
+    name: "Partner",
+    team: 0,
+    redThrees: partnerReds,
+  });
+  before.hand[0] = myRed;
+  const table = render(<RedTable snapshot={before} />);
+  const next = structuredClone(before);
+  next.token = "red-complete";
+  next.hand = before.hand.slice(1);
+  next.players[0].redThrees = [myRed];
+  table.rerender(<RedTable snapshot={next} />);
+  const output = () => table.container.querySelector("output")!;
+  expect(output().getAttribute("data-open-red-teams")).toBe("0");
+  act(() => vi.advanceTimersByTime(MOBILE_PLAY_MS + 55));
+  expect(output().getAttribute("data-book-count")).toBe("3");
+});

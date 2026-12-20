@@ -372,3 +372,64 @@ it("lands a seventh hand card on a completed book and cancels on scrolling", () 
     after.hand.length,
   );
 });
+
+it("flies a cover-swapped card from hand when a new book swaps a same-rank cover with stock", () => {
+  const [source] = pair("new");
+  const blackNines = Array.from({ length: 7 }, (_, index) => ({
+    id: `hand-9c-${index}`,
+    rank: "9",
+    suit: "clubs",
+    value: 10,
+    wild: false,
+    redThree: false,
+  }));
+  const stockRedNine = {
+    id: "stock-9h-cover",
+    rank: "9",
+    suit: "hearts",
+    value: 10,
+    wild: false,
+    redThree: false,
+  };
+  const keep = {
+    id: "keep-4",
+    rank: "4",
+    suit: "spades",
+    value: 5,
+    wild: false,
+    redThree: false,
+  };
+  const before: Snapshot = {
+    ...source,
+    phase: "play",
+    hand: [...blackNines, keep],
+    sides: source.sides.map((side) => (side.id ? side : { ...side, melds: [] })),
+  };
+  const after: Snapshot = {
+    ...before,
+    token: "cover-swapped",
+    hand: [keep],
+    sides: before.sides.map((side) =>
+      side.id
+        ? side
+        : {
+            ...side,
+            melds: [
+              {
+                id: "new-9-book",
+                creator: before.viewerId,
+                kind: "set",
+                rank: "9",
+                complete: true,
+                dirty: false,
+                bonus: 500,
+                cards: [...blackNines.slice(1), stockRedNine],
+              },
+            ],
+          },
+    ),
+  };
+  const view = render(<Table snapshot={before} />);
+  view.rerender(<Table snapshot={after} />);
+  expect(view.container.querySelectorAll(".meld-card-flight")).toHaveLength(7);
+});

@@ -53,6 +53,20 @@ export function RoundScoreSheet({
   const viewer = snapshot.players.find(
     (player) => player.id === snapshot.viewerId,
   );
+  const sideIcon = (sideId: number) => {
+    const members = snapshot.players.filter((player) => player.team === sideId);
+    if (members.every((player) => player.bot)) return { bot: true };
+    const human =
+      members.find((player) => player.id === viewer?.id) ??
+      members.find((player) => !player.bot);
+    return {
+      bot: false,
+      name:
+        human?.id === viewer?.id
+          ? (profileIcon ?? human?.profileIcon)
+          : human?.profileIcon,
+    };
+  };
   const finished = snapshot.phase === "finished";
   const waitingForHost = finished && snapshot.hostId !== snapshot.viewerId;
   const waiting = Boolean(viewer?.ready || leavingScores || busy);
@@ -140,12 +154,7 @@ export function RoundScoreSheet({
           return (
             <div className="side-result" key={item.id}>
               <h3 className="score-player-name">
-                <ProfileIcon
-                  bot={snapshot.players
-                    .filter((player) => player.team === item.id)
-                    .every((player) => player.bot)}
-                  name={item.id === viewer?.team ? profileIcon : undefined}
-                />
+                <ProfileIcon {...sideIcon(item.id)} />
                 <span>{item.name}</span>
               </h3>
               {result && (
@@ -205,14 +214,7 @@ export function RoundScoreSheet({
                   {snapshot.sides.map((side) => (
                     <th scope="col" key={side.id}>
                       <span className="score-player-name">
-                        <ProfileIcon
-                          bot={snapshot.players
-                            .filter((player) => player.team === side.id)
-                            .every((player) => player.bot)}
-                          name={
-                            side.id === viewer?.team ? profileIcon : undefined
-                          }
-                        />
+                        <ProfileIcon {...sideIcon(side.id)} />
                         <span>{side.name}</span>
                       </span>
                     </th>

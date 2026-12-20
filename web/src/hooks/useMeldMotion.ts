@@ -269,6 +269,60 @@ export function useMeldMotion(
             meldId: red ? `reds:${viewer!.id}` : meld!.id,
           });
       }
+      if (own) {
+        // When closing a book swaps a same-rank card with stock for the cover,
+        // match the cover card back to the swapped hand card's origin.
+        const matchedIds = new Set(cards.map(({ card }) => card.id));
+        const incomingHandIds = new Set(incoming.hand.map((card) => card.id));
+        const removedOriginals = fromCards.filter(
+          (card) =>
+            !incomingHandIds.has(card.id) &&
+            !matchedIds.has(card.id) &&
+            !oldMeldIds.has(card.id) &&
+            incoming.discard?.id !== card.id,
+        );
+        for (const removed of removedOriginals) {
+          const from = prior.sources.get(removed.id);
+          if (!from) continue;
+          const coverMeld = melds.find(
+            (meld) =>
+              meld.kind === "set" &&
+              meld.complete &&
+              meld.rank === removed.rank &&
+              meld.cards.some(
+                (item) =>
+                  item.rank === removed.rank &&
+                  !oldMeldIds.has(item.id) &&
+                  !matchedIds.has(item.id),
+              ),
+          );
+          const cover = coverMeld?.cards.find(
+            (item) =>
+              item.rank === removed.rank &&
+              !oldMeldIds.has(item.id) &&
+              !matchedIds.has(item.id),
+          );
+          if (!coverMeld || !cover) continue;
+          const pile = targets.find(
+            (item) => item.dataset.meldId === coverMeld.id,
+          );
+          const layer = [
+            ...(pile?.querySelectorAll<HTMLElement>("[data-card-id]") ?? []),
+          ].find((item) => item.dataset.cardId === cover.id);
+          const target =
+            layer?.querySelector(".card") ??
+            pile?.querySelector(".closed-card-stack .card");
+          if (target) {
+            matchedIds.add(cover.id);
+            cards.push({
+              card: cover,
+              from,
+              to: landingPosition(target),
+              meldId: coverMeld.id,
+            });
+          }
+        }
+      }
       if (cards.length) {
         // Paint flights in the destination stack's order, including the natural
         // card kept below wilds, rather than the hand or server card order.

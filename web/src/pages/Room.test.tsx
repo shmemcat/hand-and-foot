@@ -8,7 +8,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { command, getRoom } from "../lib/api";
+import { command, getRoom, socketCredentials } from "../lib/api";
 import type { Snapshot } from "../types";
 import { Room } from "./Room";
 import { TurnSoundProvider } from "../context/TurnSoundContext";
@@ -21,6 +21,7 @@ import { MELD_FLIGHT_MS } from "../hooks/useMeldMotion";
 import { DISCARD_FLIGHT_MS, GOING_OUT_PAUSE_MS } from "../hooks/useTableMotion";
 import party from "party-js";
 import { ENDING_EXAMPLES, endingSnapshot } from "../test/fixtures/endings";
+import { profileIcons } from "../lib/profileIconData";
 
 vi.mock("../context/AuthContext", () => ({ useAuth: () => ({ user: null }) }));
 const cardSettings = vi.hoisted(() => ({ cardBack: "single-leaves", displayMode: "uniform" }));
@@ -29,8 +30,24 @@ const sound = vi.hoisted(() => ({ play: vi.fn() }));
 vi.mock("../context/SoundContext", () => ({
   useSound: () => sound,
 }));
+const ioMock = vi.hoisted(() =>
+  vi.fn(
+    (
+      _ns?: string,
+      _opts?: {
+        auth?: (done: (data: Record<string, unknown>) => void) => void;
+      },
+    ) => ({
+      on: vi.fn(),
+      emit: vi.fn(),
+      disconnect: vi.fn(),
+      connect: vi.fn(),
+      active: true,
+    }),
+  ),
+);
 vi.mock("socket.io-client", () => ({
-  io: () => ({ on: vi.fn(), emit: vi.fn(), disconnect: vi.fn() }),
+  io: ioMock,
 }));
 vi.mock("party-js", () => ({
   default: { confetti: vi.fn(), variation: { range: () => 90 } },
@@ -3626,3 +3643,206 @@ it.each(
     });
   },
 );
+
+it("retries auto-settlement after dismissing a transient scoring error banner", async () => {
+  vi.useFakeTimers();
+  const base = fixture();
+  const scoringSnap: Snapshot = {
+    ...base,
+    phase: "scoring",
+    scoring: {
+      team: 0,
+      debt: 10,
+      remaining: 0,
+      canceled: [],
+      usedPiles: [],
+      broken: [],
+      confirmed: false,
+      revision: 1,
+      reason: "Round ended",
+      confirmedSides: [],
+      debtBreakdown: [],
+      redThreeQualified: false,
+      options: [],
+      score: {
+        team: 0,
+        cards: 0,
+        debt: 10,
+        redThrees: 0,
+        redCredit: 0,
+        books: 0,
+        goingOut: 0,
+        total: -10,
+        canceled: [],
+        lostBooks: 0,
+        broken: [],
+        uncovered: 0,
+      },
+    },
+  };
+  const confirmed: Snapshot = {
+    ...scoringSnap,
+    revision: 2,
+    phase: "round_over",
+    scoring: null,
+    history: [
+      {
+        round: 1,
+        reason: "Round ended",
+        scores: [scoringSnap.scoring!.score],
+      },
+    ],
+  };
+  vi.mocked(getRoom).mockResolvedValue(scoringSnap);
+  vi.mocked(command)
+    .mockRejectedValueOnce(new Error("Temporary network error"))
+    .mockResolvedValueOnce(confirmed);
+  await act(async () => openRoom());
+  expect(command).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole("alert").textContent).toContain(
+    "Temporary network error",
+  );
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss message" }));
+  });
+  expect(command).toHaveBeenCalledTimes(2);
+  expect(command).toHaveBeenLastCalledWith(scoringSnap, "score_confirm", {});
+});
+
+it("clamps the viewed board index when sides shrink after a concession", async () => {
+  const base = fixture();
+  const six = {
+    ...base,
+    capacity: 6,
+    scoringMode: "individual" as const,
+    players: Array.from({ length: 6 }, (_, i) => ({
+      ...base.players[i ? 1 : 0],
+      id: i ? `p${i}` : "you",
+      name: i ? `Player ${i}` : "You",
+      team: i,
+      bot: i > 0,
+    })),
+    sides: Array.from({ length: 6 }, (_, i) => ({
+      ...base.sides[0],
+      id: i,
+      name: i ? `Player ${i}` : "You",
+    })),
+  };
+  const five = {
+    ...six,
+    revision: 2,
+    token: "after-concede",
+    capacity: 5,
+    players: six.players.slice(0, 5),
+    sides: six.sides.slice(0, 5),
+  };
+  const handlers: Record<string, () => void> = {};
+  ioMock.mockReturnValueOnce({
+    on: vi.fn((event: string, cb: () => void) => {
+      handlers[event] = cb;
+    }),
+    emit: vi.fn(),
+    disconnect: vi.fn(),
+    connect: vi.fn(),
+    active: true,
+  });
+  vi.mocked(getRoom).mockResolvedValueOnce(six).mockResolvedValueOnce(five);
+  await act(async () => openRoom());
+  fireEvent.click(screen.getByRole("button", { name: "View Player 5’s board" }));
+  expect(screen.getByText(/6 \/ 6/)).toBeTruthy();
+  await act(async () => {
+    handlers["handandfoot:updated"]?.();
+  });
+  expect(screen.getByText(/5 \/ 5/)).toBeTruthy();
+  expect(screen.queryByText(/6 \/ 5/)).toBeNull();
+  expect(
+    screen
+      .getByRole("button", { name: "View Player 4’s board" })
+      .getAttribute("aria-pressed"),
+  ).toBe("true");
+});
+
+it("refreshes socket CSRF credentials dynamically on connect_error reconnect", async () => {
+  vi.useFakeTimers();
+  const handlers: Record<string, () => void> = {};
+  const fakeSocket = {
+    on: vi.fn((event: string, cb: () => void) => {
+      handlers[event] = cb;
+    }),
+    emit: vi.fn(),
+    disconnect: vi.fn(),
+    connect: vi.fn(),
+    active: false,
+  };
+  let capturedAuth: ((done: (data: Record<string, unknown>) => void) => void) | undefined;
+  ioMock.mockImplementationOnce(
+    (_ns?: string, opts?: { auth?: (done: (data: Record<string, unknown>) => void) => void }) => {
+      capturedAuth = opts?.auth;
+      return fakeSocket;
+    },
+  );
+  vi.mocked(socketCredentials)
+    .mockResolvedValueOnce({ csrf: "old-csrf" })
+    .mockResolvedValueOnce({ csrf: "fresh-csrf" });
+  vi.mocked(getRoom).mockResolvedValue(fixture());
+  await act(async () => openRoom());
+  expect(typeof capturedAuth).toBe("function");
+  const firstDone = vi.fn();
+  await act(async () => {
+    capturedAuth!(firstDone);
+  });
+  expect(firstDone).toHaveBeenCalledWith({ csrf: "old-csrf" });
+  expect(socketCredentials).toHaveBeenLastCalledWith(false);
+
+  act(() => {
+    handlers["connect_error"]?.();
+  });
+  act(() => {
+    vi.advanceTimersByTime(2000);
+  });
+  expect(fakeSocket.connect).toHaveBeenCalledTimes(1);
+  const secondDone = vi.fn();
+  await act(async () => {
+    capturedAuth!(secondDone);
+  });
+  expect(socketCredentials).toHaveBeenLastCalledWith(true);
+  expect(secondDone).toHaveBeenCalledWith({ csrf: "fresh-csrf" });
+});
+
+it("renders other human players' profile icons on the round score sheet", async () => {
+  const base = fixture();
+  const finished: Snapshot = {
+    ...base,
+    phase: "finished",
+    playMode: "online",
+    winners: [1],
+    players: [
+      { ...base.players[0], id: "you", name: "You", team: 0, bot: false, profileIcon: "cat" },
+      { ...base.players[1], id: "friend", name: "Friend", team: 1, bot: false, profileIcon: "dog" },
+    ],
+    sides: [
+      { ...base.sides[0], id: 0, name: "You", score: 5000 },
+      { ...base.sides[1], id: 1, name: "Friend", score: 10200 },
+    ],
+    history: [
+      {
+        round: 1,
+        reason: "Friend went out first.",
+        scores: [
+          { team: 0, cards: 500, debt: 0, redThrees: 0, redCredit: 0, books: 500, goingOut: 0, total: 1000, canceled: [], lostBooks: 0, broken: [], uncovered: 0 },
+          { team: 1, cards: 700, debt: 0, redThrees: 0, redCredit: 0, books: 500, goingOut: 100, total: 1300, canceled: [], lostBooks: 0, broken: [], uncovered: 0 },
+        ],
+      },
+    ],
+  };
+  vi.mocked(getRoom).mockResolvedValue(finished);
+  await act(async () => openRoom());
+  const dialog = screen.getByRole("dialog", { name: "Score sheet" });
+  await waitFor(() => {
+    const paths = Array.from(dialog.querySelectorAll("svg path")).map((node) =>
+      node.getAttribute("d"),
+    );
+    expect(paths).toContain(profileIcons.dog.paths[0]);
+    expect(paths).toContain(profileIcons.cat.paths[0]);
+  });
+});

@@ -313,3 +313,34 @@ def test_last_unready_human_account_deletion_during_round_over_advances_game(app
         data = db.session.get(Room, code).payload
         assert "account:3" not in str(data)
         engine.assert_conservation(data["game"])
+
+
+def test_rematch_replaces_conceded_partner_bot_without_stale_account_or_difficulty(app):
+    members, room = online_group(app, 4, "partnership")
+    code = room["code"]
+    with app.app_context():
+        row = db.session.get(Room, code)
+        data = copy.deepcopy(row.payload)
+        data["botDifficulty"] = "easy"
+        row.payload = data
+        db.session.commit()
+    concede(members[0], code)
+    prepare_last_round(app, code)
+    confirm(*members[1], code)
+    confirm(*members[2], code)
+    finished = view(members[1], code)
+    assert finished["phase"] == "finished"
+    assert finished["hostId"] == finished["viewerId"]
+    restarted = move(*members[1], finished, "rematch")
+    assert restarted.status_code == 200, restarted.json
+    next_game = restarted.json
+    assert next_game["phase"] == "choose" and len(next_game["players"]) == 4
+    with app.app_context():
+        game_players = db.session.get(Room, code).payload["game"]["players"]
+        bots_in_game = [p for p in game_players if p["bot"]]
+        assert len(bots_in_game) == 1
+        bot_player = bots_in_game[0]
+        assert bot_player["accountId"] is None
+        assert not bot_player["name"].endswith(" (bot)")
+        assert not bot_player.get("conceded")
+        assert bot_player.get("botDifficulty", "easy") == "easy"

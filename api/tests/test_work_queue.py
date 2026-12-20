@@ -94,3 +94,60 @@ def test_work_queue_recovers_all_human_round_over_when_all_humans_are_ready(app)
         updated = db.session.get(Room, "READY1").payload["game"]
         assert updated["phase"] == "choose" and updated["round"] == 2
         engine.assert_conservation(updated)
+
+
+def test_rejected_bot_move_falls_back_cleanly_and_circuit_breaker_stops_loops(app, monkeypatch):
+    from handandfoot_server import bots
+
+    http, headers = client(app)
+    room = create(http, headers, playMode="practice", capacity=2, scoringMode="individual")
+    code = room["code"]
+    # Move to bot's draw turn and force bots.decide to return an invalid command.
+    with app.app_context():
+        row = db.session.get(Room, code)
+        data = copy.deepcopy(row.payload)
+        game = data["game"]
+        for seat in range(len(game["players"])):
+            game = engine.apply(game, seat, {"type": "choose", "pile": 0})
+        game.update(actor=1, phase="draw", openingComplete=True, turnPresentation=None)
+        data["game"] = game
+        row.payload = data
+        db.session.commit()
+    monkeypatch.setattr(bots, "decide", lambda view, difficulty="medium": {"type": "discard", "cardId": "not-in-hand"})
+    app.extensions["tick"]()
+    with app.app_context():
+        after_draw = db.session.get(Room, code).payload["game"]
+        assert after_draw["phase"] == "play" and after_draw["actor"] == 1
+    # Next tick in play phase should fall back to a legal discard (or red-three replace) and advance.
+    app.extensions["tick"]()
+    with app.app_context():
+        after_play = db.session.get(Room, code).payload["game"]
+        assert after_play["actor"] == 0 or after_play["phase"] == "play"
+        engine.assert_conservation(after_play)
+
+    # ValueError raised directly inside bots.decide should also trigger fallback cleanly.
+    with app.app_context():
+        row = db.session.get(Room, code)
+        data = copy.deepcopy(row.payload)
+        data["game"].update(actor=1, phase="draw", openingComplete=True, turnPresentation=None)
+        row.payload = data
+        db.session.commit()
+    def broken_decide(view, difficulty="medium"):
+        raise ValueError("planner error")
+    monkeypatch.setattr(bots, "decide", broken_decide)
+    app.extensions["tick"]()
+    with app.app_context():
+        recovered = db.session.get(Room, code).payload["game"]
+        assert recovered["phase"] == "play" and recovered["actor"] == 1
+
+    # Circuit breaker: if both primary and fallback fail, discard room from pending_work.
+    with app.app_context():
+        row = db.session.get(Room, code)
+        data = copy.deepcopy(row.payload)
+        data["game"].update(actor=1, phase="play", openingComplete=True, turnPresentation=None)
+        data["game"]["players"][1]["hand"] = []
+        row.payload = data
+        db.session.commit()
+    assert code in app.extensions["handandfoot_work"]
+    app.extensions["tick"]()
+    assert code not in app.extensions["handandfoot_work"]

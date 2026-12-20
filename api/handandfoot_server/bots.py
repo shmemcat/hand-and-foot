@@ -278,7 +278,7 @@ def _search_plan_details(view, difficulty, pickup=None, *, finish=False):
         if groups:
             if not side["opened"] and points >= side["opening"]:
                 quality += 120
-            if not player["inFoot"] and len(hand) == mask.bit_count() and (pickup or view["phase"] == "play"):
+            if not player["inFoot"] and not pickup and len(hand) == mask.bit_count() and view["phase"] == "play":
                 quality += 180  # Playing into the foot preserves this turn.
             elif player["inFoot"] and remaining == 1 and clean and dirty and (pickup or view["phase"] == "play"):
                 quality += 250
@@ -401,34 +401,42 @@ def decide(view, difficulty=DEFAULT_DIFFICULTY):
     urgent = difficulty == "hard" and _urgent(view, player)
     imminent = difficulty == "hard" and _imminent_end(view, player)
     next_clearing = not next_player["inFoot"] or (next_side["clean"] and next_side["dirty"])
+    def feed_penalty(card):
+        if difficulty != "hard" or next_player["team"] == player["team"] or not next_side["opened"]:
+            return 0
+        penalty = 0
+        for meld in next_side["melds"]:
+            if len(meld["cards"]) == 6:
+                continue  # The discard cannot be used as a seventh card.
+            try:
+                meld_details([*meld["cards"], card], meld["kind"], existing=meld)
+            except ValueError:
+                continue
+            if not meld["complete"]:
+                penalty += 40 if meld["kind"] == "run" or len(meld["cards"]) >= 5 else 30
+            elif next_clearing:
+                penalty += 20 if urgent else 15
+            else:
+                penalty += 5
+        return penalty
+
     def discard_value(card):
         if card["rank"] == "3":
             return 1000 - card["value"]
         if card["wild"]:
             # Never throw a 2 over a non-wild card; only shed a 50-point Joker
-            # when the round is genuinely about to end.
+            # when the round is genuinely about to end and the next opponent
+            # cannot pick it up into a visible meld.
             if card["rank"] == "Joker" and imminent:
-                return card["value"]
+                penalty = feed_penalty(card)
+                return card["value"] - (card["value"] + 20 + penalty if penalty else 0)
             return -10000 - card["value"]
+        penalty = feed_penalty(card)
         if urgent:
-            return card["value"]
+            return card["value"] - penalty
         if difficulty != "hard":
             return card["value"] - 15 * counts[card["rank"]] - (30 if card["rank"] in useful else 0)
-        value = card["value"] - 25 * counts[card["rank"]] - (35 if card["rank"] in useful else 0)
-        if next_player["team"] != player["team"] and next_side["opened"]:
-            for meld in next_side["melds"]:
-                if len(meld["cards"]) == 6:
-                    continue  # The discard cannot be used as a seventh card.
-                try:
-                    meld_details([*meld["cards"], card], meld["kind"], existing=meld)
-                except ValueError:
-                    continue
-                if not meld["complete"]:
-                    value -= 40 if meld["kind"] == "run" or len(meld["cards"]) >= 5 else 30
-                elif next_clearing:
-                    value -= 15
-                else:
-                    value -= 5
+        value = card["value"] - 25 * counts[card["rank"]] - (35 if card["rank"] in useful else 0) - penalty
         # Preserve adjacent unique ranks for a future natural straight flush.
         if card["rank"] in RANKS:
             position = RANKS.index(card["rank"])

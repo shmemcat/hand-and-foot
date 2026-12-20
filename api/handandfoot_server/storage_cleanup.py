@@ -7,6 +7,7 @@ from .models import MatchResult, Receipt, Room, db
 
 RETENTION_SECONDS = 24 * 60 * 60
 CLEANUP_INTERVAL_SECONDS = 60 * 60
+ABANDONED_LOBBY_SECONDS = 120
 
 
 def mark_terminal(data, now=None):
@@ -92,6 +93,26 @@ def cleanup_closed_games(subscriptions, now=None, *, limit=200):
         data = row.payload
         game = data.get("game")
         finished = bool(game and game["phase"] == "finished")
+        abandoned_lobby = data["status"] == "lobby" and not game
+        if abandoned_lobby:
+            if row.code in connected:
+                continue
+            last_seen = max(
+                [row.updated_at or 0, *((p.get("lastSeen") or 0) for p in data.get("players", []))]
+            )
+            if last_seen > now - ABANDONED_LOBBY_SECONDS:
+                continue
+            expired = copy.deepcopy(data)
+            expired.update(status="closed", closedReason="empty")
+            mark_terminal(expired, now)
+            row.payload = compact(expired)
+            receipts += Receipt.query.filter_by(code=row.code).delete(
+                synchronize_session=False
+            )
+            compacted += 1
+            if compacted >= limit:
+                break
+            continue
         if data["status"] != "closed" and not finished:
             continue
         terminal_at = (
