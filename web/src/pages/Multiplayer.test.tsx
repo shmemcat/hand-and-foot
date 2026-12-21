@@ -91,9 +91,11 @@ it.each(["Guest", "Friend"])(
     await waitFor(() =>
       expect(socket.emit.mock.calls.length).toBeGreaterThan(before),
     );
-    expect(socket.emit).toHaveBeenLastCalledWith("handandfoot:subscribe", {
-      code: "INVITE",
-    });
+    expect(socket.emit).toHaveBeenLastCalledWith(
+      "handandfoot:subscribe",
+      { code: "INVITE" },
+      expect.any(Function),
+    );
     expect(request).toHaveBeenCalledWith("/rooms/INVITE/join", {
       name,
       seat: null,

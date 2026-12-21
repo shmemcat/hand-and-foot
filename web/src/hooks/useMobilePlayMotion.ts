@@ -14,7 +14,7 @@ import { bookCover } from "../lib/bookCover";
 
 export const MOBILE_PLAY_MS = 480;
 export const MOBILE_PLAY_STAGGER_MS = 55;
-type Move = { card: Card; from: CardPosition };
+type Move = { card: Card; from: CardPosition; sourceId?: string };
 type Destination = {
   kind: "meld" | "red" | "discard";
   id: string;
@@ -122,7 +122,7 @@ export function useMobilePlayMotion(
   const allMoved = new Set(
     active
       ? sequence!.groups.flatMap((group) =>
-          group.moves.map((move) => move.card.id),
+          group.moves.map((move) => move.sourceId ?? move.card.id),
         )
       : [],
   );
@@ -219,6 +219,28 @@ export function useMobilePlayMotion(
           ? [old.snapshot.discard]
           : []),
       ];
+      const addGroupMove = (
+        kind: Destination["kind"],
+        id: string,
+        team: number,
+        completes: boolean,
+        cards: Card[],
+        move: Move,
+      ) => {
+        let group = groups.find((item) => item.id === id);
+        if (!group)
+          groups.push(
+            (group = {
+              kind,
+              id,
+              team,
+              moves: [],
+              completes,
+              cards,
+            }),
+          );
+        group.moves.push(move);
+      };
       for (const card of fromCards) {
         if (incoming.hand.some((item) => item.id === card.id)) continue;
         const meld = side?.melds.find(
@@ -261,26 +283,79 @@ export function useMobilePlayMotion(
               .filter((player) => player.team === owner.team)
               .flatMap((player) => player.redThrees)
           : [];
-        let group = groups.find((item) => item.id === id);
-        if (!group)
-          groups.push(
-            (group = {
-              kind,
-              id,
-              team: owner.team,
-              moves: [],
-              completes: red
-                ? teamReds.length >= 3 && oldTeamReds.length < 3
-                : Boolean(
-                    meld?.complete &&
-                      !old.snapshot.sides
-                        .flatMap((side) => side.melds)
-                        .find((item) => item.id === id)?.complete,
-                  ),
-              cards: meld?.cards ?? (red ? teamReds : []),
-            }),
+        addGroupMove(
+          kind,
+          id,
+          owner.team,
+          red
+            ? teamReds.length >= 3 && oldTeamReds.length < 3
+            : Boolean(
+                meld?.complete &&
+                  !old.snapshot.sides
+                    .flatMap((side) => side.melds)
+                    .find((item) => item.id === id)?.complete,
+              ),
+          meld?.cards ?? (red ? teamReds : []),
+          { card, from },
+        );
+      }
+      if (owner && side) {
+        // When closing a book swaps a same-rank card with stock for the cover,
+        // match the cover card back to the swapped hand card's origin.
+        const matchedCardIds = new Set(
+          groups.flatMap((group) => group.moves.map((move) => move.card.id)),
+        );
+        const matchedSourceIds = new Set(
+          groups.flatMap((group) =>
+            group.moves.map((move) => move.sourceId ?? move.card.id),
+          ),
+        );
+        const incomingHandIds = new Set(incoming.hand.map((card) => card.id));
+        const removedOriginals = fromCards.filter(
+          (card) =>
+            !incomingHandIds.has(card.id) &&
+            !matchedSourceIds.has(card.id) &&
+            !priorTable.has(card.id) &&
+            incoming.discard?.id !== card.id,
+        );
+        for (const removed of removedOriginals) {
+          const from = old.sources.get(removed.id) ?? old.fallback;
+          if (!from) continue;
+          const coverMeld = side.melds.find(
+            (meld) =>
+              meld.kind === "set" &&
+              meld.complete &&
+              meld.rank === removed.rank &&
+              meld.cards.some(
+                (item) =>
+                  item.rank === removed.rank &&
+                  !priorTable.has(item.id) &&
+                  !matchedCardIds.has(item.id),
+              ),
           );
-        group.moves.push({ card, from });
+          const cover = coverMeld?.cards.find(
+            (item) =>
+              item.rank === removed.rank &&
+              !priorTable.has(item.id) &&
+              !matchedCardIds.has(item.id),
+          );
+          if (!coverMeld || !cover) continue;
+          matchedCardIds.add(cover.id);
+          matchedSourceIds.add(removed.id);
+          addGroupMove(
+            "meld",
+            coverMeld.id,
+            owner.team,
+            Boolean(
+              coverMeld.complete &&
+                !old.snapshot.sides
+                  .flatMap((item) => item.melds)
+                  .find((item) => item.id === coverMeld.id)?.complete,
+            ),
+            coverMeld.cards,
+            { card: cover, from, sourceId: removed.id },
+          );
+        }
       }
       if (groups.length)
         setSequence({
@@ -425,7 +500,9 @@ export function useMobilePlayMotion(
         pile.querySelector(
           ".closed-card-stack .card, .red-three-stack .card, .card",
         );
-      return node ? [{ ...move, to: landingPosition(node) }] : [];
+      return node
+        ? [{ card: move.card, from: move.from, to: landingPosition(node) }]
+        : [];
     });
     if (cards.length) {
       const old = sequence.before.sides

@@ -1446,7 +1446,7 @@ a {
     margin: 0;
     text-align: center;
   }
-  .leave-dialog > div {
+  .leave-dialog > div:not(.inline-error) {
     flex-wrap: wrap;
   }
   .leave-dialog .button {

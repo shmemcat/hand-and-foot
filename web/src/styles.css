@@ -1633,7 +1633,10 @@ legend {
   line-height: 1.7;
   margin: 18px 0 24px;
 }
-.leave-dialog > div {
+.leave-dialog .inline-error {
+  margin: 0 0 18px;
+}
+.leave-dialog > div:not(.inline-error) {
   display: flex;
   gap: 14px;
   justify-content: flex-end;
@@ -2623,7 +2626,7 @@ body {
   .leave-dialog {
     padding: 23px;
   }
-  .leave-dialog > div {
+  .leave-dialog > div:not(.inline-error) {
     gap: 10px;
   }
   .leave-dialog .button {

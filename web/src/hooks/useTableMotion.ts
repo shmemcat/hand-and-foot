@@ -142,9 +142,13 @@ export function useTableMotion(
       !flight.concealed &&
       readyId !== flight.event.id,
   );
+  const flightRef = useRef(flight);
+  flightRef.current = flight;
   // Scrolling can settle a card, but cannot end its turn ahead of the flight clock.
   const cancel = useCallback(() => {
-    if (flight?.event.kind === "discard") setLandedId(flight.event.id);
+    const activeFlight = flightRef.current;
+    if (activeFlight?.event.kind === "discard")
+      setLandedId(activeFlight.event.id);
     else
       setQueue((old) => {
         const next = old.filter(
@@ -153,7 +157,7 @@ export function useTableMotion(
         // Idle scrolling must not rerender and remeasure the whole board.
         return next.length === old.length ? old : next;
       });
-  }, [flight?.event.id]);
+  }, []);
   const blocking =
     Boolean(flight) ||
     waitingForMeld ||
@@ -482,9 +486,10 @@ export function useTableMotion(
     };
     const scroll = (event: Event) => {
       if (isPileScrollClamp(event)) return;
+      const activeFlight = flightRef.current;
       if (
-        flight?.concealed &&
-        flight.event.kind === "draw" &&
+        activeFlight?.concealed &&
+        activeFlight.event.kind === "draw" &&
         event.target instanceof HTMLElement &&
         event.target.matches(".public-hand-cards") &&
         event.target.scrollLeft === 0

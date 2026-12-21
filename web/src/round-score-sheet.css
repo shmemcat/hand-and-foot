@@ -52,6 +52,9 @@
   letter-spacing: inherit;
   white-space: nowrap;
 }
+.round-score-sheet .inline-error {
+  text-align: left;
+}
 .waiting-dots {
   display: inline-flex;
   width: 1em;

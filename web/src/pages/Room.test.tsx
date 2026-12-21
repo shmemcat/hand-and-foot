@@ -3854,7 +3854,15 @@ it("pauses the 3-second fallback poll while Socket.IO is connected and resumes o
     on: vi.fn((event: string, cb: () => void) => {
       handlers[event] = cb;
     }),
-    emit: vi.fn(),
+    emit: vi.fn(
+      (
+        event: string,
+        _payload?: unknown,
+        ack?: (reply: { ok?: boolean; error?: string }) => void,
+      ) => {
+        if (event === "handandfoot:subscribe") ack?.({ ok: true });
+      },
+    ),
     disconnect: vi.fn(),
     connect: vi.fn(),
     active: true,
@@ -3871,7 +3879,7 @@ it("pauses the 3-second fallback poll while Socket.IO is connected and resumes o
   });
   expect(getRoom).toHaveBeenCalledTimes(2);
 
-  // On connect, one immediate sync runs and 3-second fallback polls pause.
+  // On connect + clean subscribe ack, one immediate sync runs and 3-second fallback polls pause.
   await act(async () => {
     handlers["connect"]?.();
   });
@@ -3889,4 +3897,124 @@ it("pauses the 3-second fallback poll while Socket.IO is connected and resumes o
     vi.advanceTimersByTime(3000);
   });
   expect(getRoom).toHaveBeenCalledTimes(4);
+});
+
+it("keeps fallback polling active and retries subscribing when handandfoot:subscribe returns an error", async () => {
+  vi.useFakeTimers();
+  const handlers: Record<string, () => void> = {};
+  let connected = false;
+  let subscribeCallsAfterConnect = 0;
+  const fakeSocket = {
+    on: vi.fn((event: string, cb: () => void) => {
+      handlers[event] = cb;
+    }),
+    emit: vi.fn(
+      (
+        event: string,
+        _payload?: unknown,
+        ack?: (reply: { ok?: boolean; error?: string }) => void,
+      ) => {
+        if (event === "handandfoot:subscribe" && connected) {
+          subscribeCallsAfterConnect += 1;
+          ack?.(
+            subscribeCallsAfterConnect === 1
+              ? { error: "Please slow down and try again." }
+              : { ok: true },
+          );
+        }
+      },
+    ),
+    disconnect: vi.fn(),
+    connect: vi.fn(),
+    active: true,
+  };
+  ioMock.mockReturnValueOnce(fakeSocket);
+  vi.mocked(getRoom).mockClear();
+  vi.mocked(getRoom).mockResolvedValue(fixture());
+  await act(async () => openRoom());
+  expect(getRoom).toHaveBeenCalledTimes(1);
+
+  // First subscribe returns an error: polling must stay active and connection remains reconnecting.
+  connected = true;
+  await act(async () => {
+    handlers["connect"]?.();
+  });
+  expect(subscribeCallsAfterConnect).toBe(1);
+  expect(getRoom).toHaveBeenCalledTimes(2);
+  expect(screen.getByText(/Reconnecting live updates/)).toBeTruthy();
+
+  // After 3 seconds, both the fallback poll and subscribe retry run; retry succeeds and pauses polling.
+  await act(async () => {
+    vi.advanceTimersByTime(3000);
+  });
+  expect(subscribeCallsAfterConnect).toBe(2);
+  const callsAfterRetry = vi.mocked(getRoom).mock.calls.length;
+  expect(callsAfterRetry).toBeGreaterThanOrEqual(3);
+  expect(screen.queryByText(/Reconnecting live updates/)).toBeNull();
+
+  // Once subscribed cleanly, further 3-second intervals stay paused.
+  await act(async () => {
+    vi.advanceTimersByTime(9000);
+  });
+  expect(getRoom).toHaveBeenCalledTimes(callsAfterRetry);
+});
+
+it("surfaces rematch errors inside the score sheet modal and allows dismissing them", async () => {
+  const base = fixture();
+  const finished: Snapshot = {
+    ...base,
+    phase: "finished",
+    playMode: "online",
+    hostId: base.viewerId,
+    winners: [0],
+    history: [
+      {
+        round: 1,
+        reason: "You went out first.",
+        scores: [
+          { team: 0, cards: 500, debt: 0, redThrees: 0, redCredit: 0, books: 500, goingOut: 100, total: 1100, canceled: [], lostBooks: 0, broken: [], uncovered: 0 },
+          { team: 1, cards: 300, debt: 0, redThrees: 0, redCredit: 0, books: 0, goingOut: 0, total: 300, canceled: [], lostBooks: 0, broken: [], uncovered: 0 },
+        ],
+      },
+    ],
+  };
+  vi.mocked(getRoom).mockResolvedValue(finished);
+  vi.mocked(command).mockRejectedValueOnce(
+    new Error("Please wait before starting another game."),
+  );
+  await act(async () => openRoom());
+  const dialog = screen.getByRole("dialog", { name: "Score sheet" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Play Again" }));
+  const alert = await within(dialog).findByRole("alert");
+  expect(alert.textContent).toContain(
+    "Please wait before starting another game.",
+  );
+  fireEvent.click(within(alert).getByRole("button", { name: "Dismiss message" }));
+  expect(within(dialog).queryByRole("alert")).toBeNull();
+});
+
+it("surfaces concede errors inside the concede dialog even when viewing another player's board", async () => {
+  const source = fixture();
+  source.playMode = "online";
+  vi.mocked(getRoom).mockResolvedValue(source);
+  vi.mocked(command).mockRejectedValueOnce(
+    new Error("Could not concede right now."),
+  );
+  await act(async () => openRoom());
+  fireEvent.click(screen.getByRole("button", { name: "View Poppy’s board" }));
+  fireEvent.click(screen.getByLabelText("Game information and scores"));
+  fireEvent.click(screen.getByRole("button", { name: "Concede" }));
+  const dialog = screen.getByRole("dialog", { name: "Concede" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Concede" }));
+  const alert = await within(dialog).findByRole("alert");
+  expect(alert.textContent).toContain("Could not concede right now.");
+  // Closing the dialog while still viewing Poppy's board keeps the error visible on the board.
+  fireEvent.click(within(dialog).getByRole("button", { name: "Stay" }));
+  expect(screen.queryByRole("dialog", { name: "Concede" })).toBeNull();
+  const boardAlert = screen.getByRole("alert");
+  expect(boardAlert.textContent).toContain("Could not concede right now.");
+  fireEvent.click(
+    within(boardAlert).getByRole("button", { name: "Dismiss message" }),
+  );
+  expect(screen.queryByRole("alert")).toBeNull();
 });

@@ -11,7 +11,14 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 from handandfoot_server import engine
 from handandfoot_server.account_contracts import AccountIdentity
-from handandfoot_server.application import LAST_SEEN_WRITE_INTERVAL, NAMESPACE, ROOT, SOCKET_RATE_LIMIT, create_app
+from handandfoot_server.application import (
+    LAST_SEEN_WRITE_INTERVAL,
+    NAMESPACE,
+    ROOT,
+    SOCKET_RATE_LIMIT,
+    _bot_fallback_move,
+    create_app,
+)
 from handandfoot_server.game_limits import open_games
 from handandfoot_server.leaderboard import standings
 from handandfoot_server.models import MatchResult, Room, db
@@ -249,3 +256,124 @@ def test_wins_leaderboard_tie_breaker_uses_username_and_works_without_room_lock(
             ("Alice", 1),
             ("Zara", 1),
         ]
+
+
+def test_bot_fallback_move_replaces_red_three_when_stock_is_empty():
+    game = engine.new_game(
+        [
+            {"id": "p1", "name": "Bot 1", "bot": True, "team": 0},
+            {"id": "p2", "name": "Bot 2", "bot": True, "team": 1},
+        ],
+        "individual",
+        seed=7,
+    )
+    for seat in (0, 1):
+        game = engine.apply(game, seat, {"type": "choose", "pile": 0})
+    game["openingComplete"] = True
+    game = engine.apply(game, game["actor"], {"type": "draw"})
+    seat = game["actor"]
+    player = game["players"][seat]
+    red_id = next(cid for cid, card in game["cards"].items() if card["redThree"])
+    normal_id = next(cid for cid, card in game["cards"].items() if not card["redThree"])
+
+    def prepare_empty_stock_case(base, *, opened, in_foot, keep_ids):
+        state = copy.deepcopy(base)
+        # Move all stock and seat hand cards into discard, then move keep_ids cleanly into seat hand.
+        state["discard"].extend(state["stock"])
+        state["stock"] = []
+        state["discard"].extend(state["players"][seat]["hand"])
+        state["players"][seat]["hand"] = []
+        for cid in keep_ids:
+            for zone in [
+                state["discard"],
+                state["replaced"],
+                *(p["hand"] for p in state["players"]),
+                *(p["foot"] for p in state["players"]),
+                *(p["redThrees"] for p in state["players"]),
+            ]:
+                if cid in zone:
+                    zone.remove(cid)
+                    break
+            state["players"][seat]["hand"].append(cid)
+        state["sides"][player["team"]]["opened"] = opened
+        state["players"][seat]["inFoot"] = in_foot
+        return state
+
+    # Case (a): stock empty, opened=True, inFoot=True with 2 cards and no going-out books.
+    case_a = prepare_empty_stock_case(game, opened=True, in_foot=True, keep_ids=[red_id, normal_id])
+    move_a = _bot_fallback_move(case_a, seat)
+    assert move_a == {"type": "red_three", "cardId": red_id, "expose": False}
+    after_a = engine.apply(case_a, seat, move_a)
+    assert after_a["phase"] == "scoring"
+
+    # Case (b): stock empty, opened=False, only a red three in hand.
+    case_b = prepare_empty_stock_case(game, opened=False, in_foot=False, keep_ids=[red_id])
+    move_b = _bot_fallback_move(case_b, seat)
+    assert move_b == {"type": "red_three", "cardId": red_id, "expose": False}
+    after_b = engine.apply(case_b, seat, move_b)
+    assert after_b["phase"] == "scoring"
+
+
+def test_socket_connect_missing_auth_skips_http_rate_limit_and_handles_non_ascii(tmp_path):
+    prod_like = make_app(
+        tmp_path,
+        "socket_guard.sqlite",
+        TESTING=False,
+        RATE_LIMIT_ENABLED=True,
+        HTTP_MUTATION_RATE_LIMIT=2,
+        GAME_CREATIONS_PER_MINUTE=10,
+        GAME_ACCOUNT_TOKENS={"handandfoot": "k" * 32},
+    )
+    http = prod_like.test_client()
+    csrf = http.get(ROOT + "/session").json["csrf"]
+    socketio = prod_like.extensions["socketio"]
+
+    # Missing/empty/malformed/non-ASCII auth on Socket.IO connect must reject cleanly
+    # without consuming HTTP mutation rate-limit slots or raising GameLimit/TypeError.
+    for bad_auth in (None, {}, {"csrf": None}, {"csrf": "é"}, {"csrf": "\ud800"}, "not-a-dict"):
+        sock = socketio.test_client(
+            prod_like,
+            namespace=NAMESPACE,
+            flask_test_client=http,
+            auth=bad_auth,
+            headers={"Origin": "http://localhost:3004"},
+        )
+        assert not sock.is_connected(NAMESPACE)
+
+    # All HTTP_MUTATION_RATE_LIMIT slots must still be available.
+    headers = {"X-Handandfoot-CSRF": csrf, "Origin": "http://localhost:3004"}
+    for idx in range(2):
+        res = http.post(
+            ROOT + "/rooms",
+            headers=headers,
+            json={"name": f"Player {idx}", "capacity": 2, "scoringMode": "individual", "playMode": "online"},
+        )
+        assert res.status_code == 200
+
+    # Even once HTTP rate limit is exhausted, empty socket auth still rejects cleanly (no uncaught GameLimit).
+    exhausted = socketio.test_client(
+        prod_like,
+        namespace=NAMESPACE,
+        flask_test_client=http,
+        auth={},
+        headers={"Origin": "http://localhost:3004"},
+    )
+    assert not exhausted.is_connected(NAMESPACE)
+
+    # Non-ASCII CSRF header and non-ASCII internal Authorization token return 403, not 500 TypeError.
+    fresh_app = make_app(tmp_path, "non_ascii.sqlite", GAME_ACCOUNT_TOKENS={"handandfoot": "k" * 32})
+    fresh_http = fresh_app.test_client()
+    fresh_http.get(ROOT + "/session")
+    bad_csrf = fresh_http.post(
+        ROOT + "/rooms",
+        headers={"X-Handandfoot-CSRF": "é", "Origin": "http://localhost:3004"},
+        json={"name": "Emily", "capacity": 2, "scoringMode": "individual", "playMode": "online"},
+    )
+    assert bad_csrf.status_code == 403
+
+    bad_cleanup = fresh_http.post(
+        "/_internal/games/v1/handandfoot/delete-user",
+        headers={"X-Cards-Service": "accounts", "Authorization": "Bearer é"},
+        json={"user_id": 1, "request_id": "a" * 32},
+    )
+    assert bad_cleanup.status_code == 403

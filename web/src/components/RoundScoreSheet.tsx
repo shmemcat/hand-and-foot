@@ -27,6 +27,8 @@ export function RoundScoreSheet({
   leavingScores = false,
   totalsLanded = true,
   busy = false,
+  error = "",
+  onDismissError,
   onClose,
   onContinue,
   onLeave,
@@ -41,6 +43,8 @@ export function RoundScoreSheet({
   leavingScores?: boolean;
   totalsLanded?: boolean;
   busy?: boolean;
+  error?: string;
+  onDismissError?: () => void;
   onClose: () => void;
   onContinue: () => void;
   onLeave: () => void;
@@ -290,6 +294,21 @@ export function RoundScoreSheet({
               onClick={onLeave}
             >
               {snapshot.spectating ? "Stop Watching" : snapshot.playMode === "practice" ? "Home" : "Leave Lobby"}
+            </button>
+          )}
+        </div>
+      )}
+      {error && (
+        <div className="error inline-error" role="alert">
+          <span>{error}</span>
+          {onDismissError && (
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="Dismiss message"
+              onClick={onDismissError}
+            >
+              <Icon name="close" />
             </button>
           )}
         </div>

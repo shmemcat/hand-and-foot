@@ -14,6 +14,7 @@ import {
   DRAW_STAGGER_MS,
   RED_REPLACEMENT_MS,
 } from "./useDrawMotion";
+import { BOARD_TRANSITION_MS } from "../lib/cardAnimations";
 import type { Snapshot, TableEvent } from "../types";
 
 vi.mock("../context/CardBackContext", () => ({
@@ -532,4 +533,97 @@ it("preserves the reading pause with reduced motion while showing the discard im
     vi.advanceTimersByTime(GOING_OUT_PAUSE_MS);
   });
   expect(view.container.querySelector("output")?.textContent).toBe("scoring");
+});
+
+it("keeps a promoted concealed draw animation alive on public-hand scroll clamps at scrollLeft 0", () => {
+  function FollowTable({
+    snapshot,
+    publicPlayer,
+  }: {
+    snapshot: Snapshot;
+    publicPlayer?: string;
+  }) {
+    const board = useRef<HTMLDivElement>(null);
+    const motion = useTableMotion(
+      snapshot,
+      snapshot,
+      board,
+      false,
+      1,
+      1,
+      false,
+      false,
+      0,
+      true,
+    );
+    return (
+      <div ref={board} className="game-page">
+        <header className="game-header">
+          <div className="draw-pile">
+            <div className="draw-deck-cards">
+              <Card small />
+            </div>
+          </div>
+          <div className="discard-pickup">
+            <Card card={snapshot.discard ?? undefined} small />
+          </div>
+        </header>
+        <output
+          data-hand-event-id={motion.handEvent?.id ?? ""}
+          data-flight-id={motion.flight?.event.id ?? ""}
+          data-concealed={String(Boolean(motion.flight?.concealed))}
+        />
+        <section className="hand-dock" data-public-player={publicPlayer}>
+          <div className="public-hand-cards">
+            <div data-public-slot="1">
+              <Card small />
+            </div>
+            <div data-public-slot="2">
+              <Card small />
+            </div>
+          </div>
+        </section>
+        {motion.flight && <TableCards flight={motion.flight} />}
+      </div>
+    );
+  }
+
+  const source = before();
+  const after = { ...source, revision: 1, tableEvents: [draw] };
+  const view = render(<FollowTable snapshot={source} />);
+  // Queue a draw before the actor's public hand is mounted; waitingForBoard holds it with concealed=false.
+  view.rerender(<FollowTable snapshot={after} />);
+  const output = () => view.container.querySelector("output")!;
+  expect(output().getAttribute("data-hand-event-id")).toBe(draw.id);
+  expect(output().getAttribute("data-flight-id")).toBe("");
+  expect(output().getAttribute("data-concealed")).toBe("false");
+
+  // Follow switches the footer to the actor and the board transition promotes the same flight in place.
+  view.rerender(<FollowTable snapshot={after} publicPlayer={draw.playerId} />);
+  act(() => {
+    vi.advanceTimersByTime(BOARD_TRANSITION_MS);
+  });
+  expect(output().getAttribute("data-flight-id")).toBe(draw.id);
+  expect(output().getAttribute("data-concealed")).toBe("true");
+  expect(
+    view.container.querySelectorAll('.table-card-flight[data-event-kind="draw"]'),
+  ).toHaveLength(2);
+
+  // Dispatching a scroll clamp on .public-hand-cards at scrollLeft === 0 must not cancel the flight.
+  const publicCards = view.container.querySelector<HTMLElement>(
+    ".public-hand-cards",
+  )!;
+  publicCards.scrollLeft = 0;
+  act(() => {
+    publicCards.dispatchEvent(new Event("scroll", { bubbles: false }));
+  });
+  expect(
+    view.container.querySelectorAll('.table-card-flight[data-event-kind="draw"]'),
+  ).toHaveLength(2);
+
+  // Flight finishes normally after its duration.
+  act(() => {
+    vi.advanceTimersByTime(DRAW_FLIGHT_MS + DRAW_STAGGER_MS);
+  });
+  expect(view.container.querySelector(".table-flight-layer")).toBeNull();
 });

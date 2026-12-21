@@ -50,6 +50,8 @@ function Table({
           data-flight-count={motion.flight?.cards.length}
           data-source-top={motion.flight?.cards[0]?.from.top}
           data-book-count={motion.bookFlight?.cards.length}
+          data-hidden-ids={[...motion.hiddenIds].join(",")}
+          data-hand-hidden-ids={[...motion.handHiddenIds].join(",")}
         />
       </div>
     </main>
@@ -349,4 +351,57 @@ it("completes mobile red threes using the combined team total with a partner", (
   expect(output().getAttribute("data-open-red-teams")).toBe("0");
   act(() => vi.advanceTimersByTime(MOBILE_PLAY_MS + 55));
   expect(output().getAttribute("data-book-count")).toBe("3");
+});
+
+it("flies all seven cards when closing a mobile book swaps a natural cover card with stock", () => {
+  const before = mobileTableFixture(9);
+  before.hand = before.hand.map((card, index) =>
+    index < 7
+      ? {
+          ...card,
+          id: `hand-8-${index}`,
+          rank: "8",
+          suit: index < 4 ? "hearts" : "spades",
+          wild: index >= 4,
+          value: index >= 4 ? 20 : 10,
+        }
+      : card,
+  );
+  const table = render(<Table snapshot={before} />);
+  const next = structuredClone(before);
+  next.token = "cover-swapped-book";
+  next.hand = before.hand.slice(7);
+  const stockCover = {
+    id: "stock-cover-8",
+    rank: "8",
+    suit: "clubs",
+    value: 10,
+    wild: false,
+    redThree: false,
+  };
+  // arrange_book_covers swapped hand-8-0 with stock-cover-8.
+  next.sides[0].melds.push({
+    ...before.sides[0].melds[0],
+    id: "swapped-book",
+    rank: "8",
+    kind: "set",
+    cards: [stockCover, ...before.hand.slice(1, 7)],
+    complete: true,
+    dirty: true,
+    bonus: 300,
+  });
+  table.rerender(<Table snapshot={next} />);
+  const output = () => table.container.querySelector("output")!;
+  expect(output().getAttribute("data-target")).toBe("swapped-book");
+  expect(output().getAttribute("data-flight-count")).toBe("7");
+  expect(output().getAttribute("data-hidden-ids")?.split(",")).toContain(
+    "stock-cover-8",
+  );
+  expect(output().getAttribute("data-hand-hidden-ids")?.split(",")).toContain(
+    "hand-8-0",
+  );
+  act(() => vi.advanceTimersByTime(MOBILE_PLAY_MS + 6 * 55));
+  expect(output().getAttribute("data-book-count")).toBe("7");
+  act(() => vi.advanceTimersByTime(BOOK_CLOSE_MS));
+  expect(output().getAttribute("data-active")).toBe("false");
 });

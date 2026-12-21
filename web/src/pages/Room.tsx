@@ -179,6 +179,7 @@ export function Room() {
   const [leaving, setLeaving] = useState(false);
   const live = useRef(true);
   const roomSocket = useRef<Socket | undefined>(undefined);
+  const subscribeSocket = useRef<(() => void) | undefined>(undefined);
   const currentCode = useRef(code);
   currentCode.current = code;
   const accept = useCallback((incoming: Snapshot) => {
@@ -597,12 +598,15 @@ export function Room() {
     setDrafts([]);
     setSelected([]);
     void refresh();
+    let socketConnected = false;
     let socketLive = false;
     const poll = window.setInterval(() => {
       if (!socketLive) void refresh();
     }, 3000);
     let disposed = false;
     let reconnectTimer: number | undefined;
+    let subscribeTimer: number | undefined;
+    let subscribeAttempt = 0;
     let forceRefreshCsrf = false;
     const socket: Socket = io("/hand-and-foot", {
       path: "/hand-and-foot/socket.io",
@@ -622,23 +626,66 @@ export function Room() {
       },
       transports: ["websocket", "polling"],
     });
+    const subscribe = (retry = false) => {
+      if (disposed || (retry && !socketConnected)) return;
+      if (subscribeTimer !== undefined) {
+        window.clearTimeout(subscribeTimer);
+        subscribeTimer = undefined;
+      }
+      socketLive = false;
+      const attempt = ++subscribeAttempt;
+      socket.emit(
+        "handandfoot:subscribe",
+        { code },
+        (reply?: { ok?: boolean; error?: string }) => {
+          if (disposed || !socketConnected || attempt !== subscribeAttempt)
+            return;
+          if (reply?.ok && !reply.error) {
+            socketLive = true;
+            setConnection("live");
+            if (retry) void refresh();
+            return;
+          }
+          socketLive = false;
+          setConnection("polling");
+          if (subscribeTimer === undefined) {
+            subscribeTimer = window.setTimeout(() => {
+              subscribeTimer = undefined;
+              subscribe(true);
+            }, 3000);
+          }
+        },
+      );
+    };
     roomSocket.current = socket;
+    subscribeSocket.current = () => subscribe(false);
     socket.on("connect", () => {
       if (reconnectTimer !== undefined) {
         window.clearTimeout(reconnectTimer);
         reconnectTimer = undefined;
       }
-      socketLive = true;
-      setConnection("live");
-      socket.emit("handandfoot:subscribe", { code });
+      socketConnected = true;
+      subscribe(false);
       void refresh();
     });
     socket.on("disconnect", () => {
+      socketConnected = false;
       socketLive = false;
+      subscribeAttempt += 1;
+      if (subscribeTimer !== undefined) {
+        window.clearTimeout(subscribeTimer);
+        subscribeTimer = undefined;
+      }
       setConnection("polling");
     });
     socket.on("connect_error", () => {
+      socketConnected = false;
       socketLive = false;
+      subscribeAttempt += 1;
+      if (subscribeTimer !== undefined) {
+        window.clearTimeout(subscribeTimer);
+        subscribeTimer = undefined;
+      }
       setConnection("polling");
       forceRefreshCsrf = true;
       invalidateGameSession();
@@ -654,17 +701,22 @@ export function Room() {
     });
     return () => {
       disposed = true;
+      socketConnected = false;
+      socketLive = false;
+      subscribeAttempt += 1;
       live.current = false;
       window.clearInterval(poll);
       if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer);
+      if (subscribeTimer !== undefined) window.clearTimeout(subscribeTimer);
       socket.disconnect();
       roomSocket.current = undefined;
+      subscribeSocket.current = undefined;
     };
   }, [code, refresh, authLoading]);
   useEffect(() => {
     if (roomSnapshot?.viewerId) {
       // An invite visitor connects before joining; subscribe again once seated.
-      roomSocket.current?.emit("handandfoot:subscribe", { code });
+      subscribeSocket.current?.();
     }
   }, [roomSnapshot?.viewerId, code]);
   const viewer = snapshot?.players.find(
@@ -1305,6 +1357,34 @@ export function Room() {
       ? snapshot.message ===
         "Waiting for the other players to choose their hands."
       : snapshot.phase === "choose" && viewer?.chosen;
+    const dismissError = () => {
+      settlingScore.current = "";
+      setError("");
+    };
+    const errorAlert = error ? (
+      <div className="error inline-error" role="alert">
+        <span>{error}</span>
+        <button
+          type="button"
+          className="icon-button"
+          aria-label="Dismiss message"
+          onClick={dismissError}
+        >
+          <Icon name="close" />
+        </button>
+      </div>
+    ) : null;
+    const scoreSheetOpen =
+      !recordOpen &&
+      ((review && !resultsHidden) ||
+        (scoresOpen && snapshot.phase !== "scoring"));
+    const handDockExpanded =
+      scoringInProgress ||
+      handExpanded ||
+      (viewingOwnHand && mobileGame && footMotion.active);
+    const errorInModal = leaving || scoreSheetOpen;
+    const errorInHandDock =
+      !setup && !errorInModal && (!mobileGame || handDockExpanded);
     const waitingForTable =
       snapshot.message === "Waiting for the table to be ready." ||
       (!motion &&
@@ -1724,14 +1804,11 @@ export function Room() {
             )}
           </div>
         )}
+        {!errorInModal && !errorInHandDock && errorAlert}
         {!setup && (
           <HandDock
             mobile={mobileGame}
-            expanded={
-              scoringInProgress ||
-              handExpanded ||
-              (viewingOwnHand && mobileGame && footMotion.active)
-            }
+            expanded={handDockExpanded}
             onExpand={setHandExpanded}
             locked={
               viewingOwnHand &&
@@ -2160,21 +2237,6 @@ export function Room() {
                     )}
                   </>
                 )}
-                {error && (
-                  <div className="error inline-error" role="alert">
-                    <span>{error}</span>
-                    <button
-                      className="icon-button"
-                      aria-label="Dismiss message"
-                      onClick={() => {
-                        settlingScore.current = "";
-                        setError("");
-                      }}
-                    >
-                      <Icon name="close" />
-                    </button>
-                  </div>
-                )}
               </>
             ) : (
               <PublicHand
@@ -2198,20 +2260,21 @@ export function Room() {
                 handTabs={mobileGame ? undefined : handTabs}
               />
             )}
+            {errorInHandDock && errorAlert}
           </HandDock>
         )}
-        {!recordOpen &&
-          ((review && !resultsHidden) ||
-            (scoresOpen && snapshot.phase !== "scoring")) && (
-            <div className="modal-backdrop">
-              <RoundScoreSheet
-                id="round-results"
-                snapshot={snapshot}
-                profileIcon={user?.profile_icon}
-                review={review}
-                leavingScores={leavingScores}
-                totalsLanded={totalsLanded}
-                busy={busy}
+        {scoreSheetOpen && (
+          <div className="modal-backdrop">
+            <RoundScoreSheet
+              id="round-results"
+              snapshot={snapshot}
+              profileIcon={user?.profile_icon}
+              review={review}
+              leavingScores={leavingScores}
+              totalsLanded={totalsLanded}
+              busy={busy}
+              error={leaving ? "" : error}
+              onDismissError={dismissError}
                 resultNotice={
                   (snapshot.developmentFixture || !user) && (
                     <p className="win-stats-notice">
@@ -2369,6 +2432,7 @@ ${selector} > .meld-kind, ${selector} > .meld-count {opacity:0;transition:none;}
                     : "Your player will be removed from this game."}
                 </p>
               )}
+              {errorAlert}
               <div>
                 <button
                   autoFocus

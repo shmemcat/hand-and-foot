@@ -30,8 +30,12 @@ def register_cleanup(app, lock, announce, disconnect_principal=None):
     @app.post("/_internal/games/v1/handandfoot/delete-user")
     def delete_user():
         expected = app.config["GAME_ACCOUNT_TOKENS"].get("handandfoot", "")
-        if (len(expected) < 32 or request.headers.get("X-Cards-Service") != "accounts"
-                or not secrets.compare_digest(request.headers.get("Authorization", ""), "Bearer " + expected)):
+        authorization = request.headers.get("Authorization", "")
+        try:
+            authorized = secrets.compare_digest(authorization.encode("utf-8"), ("Bearer " + expected).encode("utf-8"))
+        except UnicodeEncodeError:
+            authorized = False
+        if len(expected) < 32 or request.headers.get("X-Cards-Service") != "accounts" or not authorized:
             return jsonify(error="Not authorized"), 403
         value = request.get_json(silent=True)
         if (not isinstance(value, dict) or type(value.get("user_id")) is not int

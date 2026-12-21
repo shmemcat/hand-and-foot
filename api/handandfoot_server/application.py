@@ -265,18 +265,18 @@ def create_app(config=None):
             queue.append(now)
             return True
 
-    def guard(token=None):
-        if token is None:
+    def guard(token=None, *, socket=False):
+        if not socket:
             check_http_rate_limit()
         origin = request.headers.get("Origin")
         if origin is not None:
             if origin not in app.config["ALLOWED_ORIGINS"]:
                 raise PermissionError("This request did not come from the game site.")
-        elif token is None and not app.testing:
+        elif not socket and not app.testing:
             raise PermissionError("This request did not come from the game site.")
-        supplied = request.headers.get("X-Handandfoot-CSRF") if token is None else token
+        supplied = token if socket else request.headers.get("X-Handandfoot-CSRF")
         expected = session.get("csrf")
-        if not expected or not isinstance(supplied, str) or not secrets.compare_digest(expected, supplied):
+        if not _tokens_match(expected, supplied):
             raise PermissionError("Refresh the page to reconnect securely.")
 
     def body():
@@ -805,7 +805,7 @@ def create_app(config=None):
     @socketio.on("connect", namespace=NAMESPACE)
     def socket_connect(auth):
         try:
-            guard((auth or {}).get("csrf"))
+            guard(auth.get("csrf") if isinstance(auth, dict) else None, socket=True)
             socket_actors[request.sid] = resolve_identity()
             return True
         except (PermissionError, AccountsUnavailable):
@@ -994,14 +994,20 @@ def _bot_fallback_move(game, seat):
     if phase == "play":
         red = next((card_id for card_id in player["hand"] if game["cards"][card_id]["redThree"]), None)
         if red is not None:
-            if game["stock"]:
-                return {"type": "red_three", "cardId": red, "expose": False}
-            if game["sides"][player["team"]]["opened"]:
-                return {"type": "red_three", "cardId": red, "expose": True}
+            return {"type": "red_three", "cardId": red, "expose": False}
         discard = next((card_id for card_id in player["hand"] if not game["cards"][card_id]["redThree"]), None)
         if discard is not None:
             return {"type": "discard", "cardId": discard}
     return None
+
+
+def _tokens_match(expected, supplied):
+    if not isinstance(expected, str) or not expected or not isinstance(supplied, str):
+        return False
+    try:
+        return secrets.compare_digest(expected.encode("utf-8"), supplied.encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
 
 
 def clean_name(value):
