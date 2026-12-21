@@ -592,6 +592,7 @@ export function Room() {
   useEffect(() => {
     if (authLoading) return;
     live.current = true;
+    settlingScore.current = "";
     setSnapshot(null);
     setError("");
     setRemoved(false);
@@ -916,6 +917,10 @@ export function Room() {
       !tableMotion.blocking,
   );
   useEffect(() => {
+    if (snapshot?.phase !== "scoring") {
+      settlingScore.current = "";
+      return;
+    }
     if (!canSettleScore || !automaticScoreCommand) return;
     if (error) {
       const retry = window.setTimeout(() => {
@@ -924,7 +929,7 @@ export function Room() {
       }, 1500);
       return () => clearTimeout(retry);
     }
-    const key = `${snapshot?.code}:${snapshot?.round}:${snapshot?.viewerId}:${snapshot?.scoring?.revision}:${automaticScoreCommand}`;
+    const key = `${snapshot?.code}:${snapshot?.opening?.id ?? ""}:${snapshot?.round}:${snapshot?.viewerId}:${snapshot?.scoring?.revision}:${automaticScoreCommand}`;
     if (settlingScore.current === key) return;
     settlingScore.current = key;
     void act(automaticScoreCommand);
@@ -932,6 +937,8 @@ export function Room() {
     canSettleScore,
     automaticScoreCommand,
     snapshot?.code,
+    snapshot?.phase,
+    snapshot?.opening?.id,
     snapshot?.round,
     snapshot?.viewerId,
     snapshot?.scoring?.revision,

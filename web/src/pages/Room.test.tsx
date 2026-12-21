@@ -829,6 +829,139 @@ it.each(["round-partners", "game-partners"])(
   },
 );
 
+it("automatically confirms round 1 scoring again after an in-place rematch", async () => {
+  vi.useFakeTimers();
+  const base = fixture();
+  base.playMode = "online";
+  base.hostId = base.viewerId;
+  const roundScore = {
+    team: 0,
+    cards: 0,
+    debt: 0,
+    redThrees: 0,
+    redCredit: 0,
+    books: 500,
+    goingOut: 100,
+    total: 600,
+    canceled: [],
+    lostBooks: 0,
+    broken: [],
+    uncovered: 0,
+  };
+  const makeScoring = (revision: number, dealId: string): Snapshot => ({
+    ...base,
+    revision,
+    token: `scoring-${dealId}`,
+    round: 1,
+    phase: "scoring",
+    actorId: null,
+    hand: [],
+    footTop: null,
+    opening: { id: dealId, ready: [base.viewerId], complete: true },
+    players: base.players.map((player) => ({
+      ...player,
+      inFoot: true,
+      handCount: 0,
+      footCount: 0,
+    })),
+    scoring: {
+      team: 0,
+      debt: 0,
+      remaining: 0,
+      canceled: [],
+      usedPiles: [],
+      broken: [],
+      confirmed: false,
+      revision: 0,
+      reason: "You went out.",
+      confirmedSides: [],
+      debtBreakdown: [],
+      options: [],
+      score: roundScore,
+    },
+  });
+  const match1Scoring = makeScoring(1, "deal-1");
+  const match1Finished: Snapshot = {
+    ...match1Scoring,
+    revision: 2,
+    token: "finished-1",
+    phase: "finished",
+    scoring: null,
+    winners: [0],
+    history: [{ round: 1, reason: "You went out.", scores: [roundScore] }],
+  };
+  const match2Draw: Snapshot = {
+    ...base,
+    revision: 3,
+    token: "match-2-draw",
+    round: 1,
+    phase: "draw",
+    opening: { id: "deal-2", ready: [base.viewerId], complete: true },
+    scoring: null,
+  };
+  const match2Scoring = makeScoring(4, "deal-2");
+  const match2Confirmed: Snapshot = {
+    ...match2Scoring,
+    revision: 5,
+    token: "confirmed-2",
+    scoring: { ...match2Scoring.scoring!, confirmed: true },
+  };
+  const match3Scoring = makeScoring(6, "deal-3");
+  const match3RoundOver: Snapshot = {
+    ...match3Scoring,
+    revision: 7,
+    token: "round-over-3",
+    phase: "round_over",
+    scoring: null,
+    history: [{ round: 1, reason: "You went out.", scores: [roundScore] }],
+  };
+
+  vi.mocked(getRoom).mockResolvedValue(match1Scoring);
+  vi.mocked(command)
+    .mockResolvedValueOnce(match1Finished)
+    .mockResolvedValueOnce(match2Draw)
+    .mockResolvedValueOnce(match2Confirmed)
+    .mockResolvedValueOnce(match3RoundOver);
+
+  openRoom();
+  await act(async () => {});
+  expect(command).toHaveBeenCalledExactlyOnceWith(
+    match1Scoring,
+    "score_confirm",
+    {},
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Skip animation" }));
+  const dialog = screen.getByRole("dialog", { name: "Score sheet" });
+
+  vi.mocked(getRoom).mockResolvedValue(match2Draw);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Play Again" }));
+  await act(async () => vi.advanceTimersByTime(240));
+  expect(command).toHaveBeenNthCalledWith(2, match1Finished, "rematch", {});
+
+  vi.mocked(getRoom).mockResolvedValue(match2Scoring);
+  await act(async () => vi.advanceTimersByTime(3000));
+  expect(command).toHaveBeenNthCalledWith(
+    3,
+    match2Scoring,
+    "score_confirm",
+    {},
+  );
+  expect(command).toHaveBeenCalledTimes(3);
+
+  // Even without leaving phase: "scoring", a new opening.id still triggers settlement.
+  vi.mocked(getRoom).mockResolvedValue(match3Scoring);
+  await act(async () => vi.advanceTimersByTime(3000));
+  expect(command).toHaveBeenNthCalledWith(
+    4,
+    match3Scoring,
+    "score_confirm",
+    {},
+  );
+  expect(command).toHaveBeenCalledTimes(4);
+  fireEvent.click(screen.getByRole("button", { name: "Skip animation" }));
+  expect(screen.getByRole("dialog", { name: "Score sheet" })).toBeTruthy();
+});
+
 it.each([
   [50, 0, "9", 3, "4", 4],
   [90, 3001, "A", 3, "10", 3],
