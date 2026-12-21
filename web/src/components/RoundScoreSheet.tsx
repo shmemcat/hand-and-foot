@@ -72,6 +72,7 @@ export function RoundScoreSheet({
     };
   };
   const finished = snapshot.phase === "finished";
+  const latest = snapshot.history.at(-1);
   const waitingForHost = finished && snapshot.hostId !== snapshot.viewerId;
   const waiting = Boolean(viewer?.ready || leavingScores || busy);
   const [hostHint, setHostHint] = useState(false);
@@ -146,22 +147,22 @@ export function RoundScoreSheet({
             "Adding the final round…"
           )
         ) : (
-          snapshot.history.at(-1)?.reason ||
+          latest?.reason ||
           "Your round totals will appear here."
         )}
       </p>
       <div className="score-details">
         {snapshot.sides.map((item) => {
-          const result = snapshot.history
-            .at(-1)
-            ?.scores.find((score) => score.team === item.id);
+          const result = latest?.scores.find(
+            (score) => score.team === item.id,
+          );
           return (
             <div className="side-result" key={item.id}>
               <h3 className="score-player-name">
                 <ProfileIcon {...sideIcon(item.id)} />
                 <span>{item.name}</span>
               </h3>
-              {result && (
+              {latest && result && (
                 <dl>
                   <div>
                     <dt>Books &amp; straights</dt>
@@ -184,7 +185,7 @@ export function RoundScoreSheet({
                     <dd>{number(result.redThrees)}</dd>
                   </div>
                   <div className="round-total">
-                    <dt>Round {snapshot.round}</dt>
+                    <dt>Round {latest.round}</dt>
                     <dd>{number(result.total)}</dd>
                   </div>
                 </dl>

@@ -8,7 +8,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { command, getRoom, socketCredentials } from "../lib/api";
+import { command, GameApiError, getRoom, socketCredentials } from "../lib/api";
 import type { Snapshot } from "../types";
 import { Room } from "./Room";
 import { TurnSoundProvider } from "../context/TurnSoundContext";
@@ -828,6 +828,206 @@ it.each(["round-partners", "game-partners"])(
     expect(screen.getByRole("dialog", { name: "Score sheet" })).toBeTruthy();
   },
 );
+
+it.each(["confirmed", "round_over", "advanced"] as const)(
+  "handles partnership auto-settlement 409 STALE_STATE cleanly when refresh returns %s",
+  async (outcome) => {
+    vi.useFakeTimers();
+    const source = partnershipFixture(4);
+    source.playMode = "online";
+    source.phase = "scoring";
+    source.actorId = null;
+    const score = {
+      team: 0,
+      cards: 60,
+      debt: 20,
+      redThrees: 0,
+      redCredit: 0,
+      books: 500,
+      goingOut: 0,
+      total: 540,
+      canceled: [],
+      lostBooks: 0,
+      broken: [],
+      uncovered: 20,
+    };
+    source.scoring = {
+      team: 0,
+      debt: 20,
+      remaining: 20,
+      canceled: [],
+      usedPiles: [],
+      broken: [],
+      confirmed: false,
+      revision: 0,
+      reason: "Maya went out.",
+      confirmedSides: [],
+      debtBreakdown: [],
+      score,
+      options: [
+        {
+          id: "open-aces",
+          label: "Aces",
+          points: 60,
+          bonusAtRisk: 0,
+          cardIds: source.hand.map((card) => card.id),
+          redThree: false,
+        },
+      ],
+    };
+    const paid: Snapshot = {
+      ...source,
+      revision: 2,
+      token: "paid",
+      scoring: {
+        ...source.scoring,
+        revision: 1,
+        remaining: 0,
+        options: [],
+        usedPiles: ["open-aces"],
+      },
+    };
+    const confirmed: Snapshot = {
+      ...paid,
+      revision: 3,
+      token: "confirmed",
+      scoring: {
+        ...paid.scoring!,
+        revision: 2,
+        confirmed: true,
+        confirmedSides: [0],
+      },
+    };
+    const result: Snapshot = {
+      ...confirmed,
+      revision: 4,
+      token: "round-over",
+      phase: "round_over",
+      scoring: null,
+      history: [
+        {
+          round: source.round,
+          reason: source.scoring.reason,
+          scores: [score],
+        },
+      ],
+    };
+    const staleError = new GameApiError(
+      "The table has moved on. Your cards are safe; refresh the view and try again.",
+      409,
+      "STALE_STATE",
+    );
+    const refreshed =
+      outcome === "confirmed"
+        ? confirmed
+        : outcome === "round_over"
+          ? result
+          : paid;
+    vi.mocked(getRoom)
+      .mockResolvedValueOnce(source)
+      .mockResolvedValue(refreshed);
+    if (outcome === "advanced") {
+      vi.mocked(command)
+        .mockRejectedValueOnce(staleError)
+        .mockResolvedValueOnce(result);
+    } else {
+      vi.mocked(command).mockRejectedValueOnce(staleError);
+    }
+    openRoom();
+    await act(async () => {});
+    expect(command).toHaveBeenNthCalledWith(1, source, "score_auto", {});
+    expect(screen.queryByRole("alert")).toBeNull();
+    if (outcome === "advanced") {
+      expect(command).toHaveBeenNthCalledWith(2, paid, "score_confirm", {});
+      expect(command).toHaveBeenCalledTimes(2);
+    } else {
+      expect(command).toHaveBeenCalledTimes(1);
+    }
+    if (outcome === "confirmed") {
+      vi.mocked(getRoom).mockResolvedValue(result);
+      await act(async () => vi.advanceTimersByTime(3000));
+      expect(screen.queryByRole("alert")).toBeNull();
+      for (
+        let step = 0;
+        step < 40 && !screen.queryByRole("dialog", { name: "Score sheet" });
+        step++
+      )
+        await act(async () => vi.advanceTimersByTime(2000));
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "Skip animation" }));
+    }
+    const sheet = screen.getByRole("dialog", { name: "Score sheet" });
+    expect(within(sheet).queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(command).toHaveBeenCalledTimes(outcome === "advanced" ? 2 : 1);
+
+    // Genuine manual-action errors inside RoundScoreSheet still surface.
+    vi.mocked(command).mockRejectedValueOnce(staleError);
+    fireEvent.click(within(sheet).getByRole("button", { name: "Next Round" }));
+    await act(async () => {});
+    expect(within(sheet).getByRole("alert").textContent).toContain(
+      "The table has moved on.",
+    );
+  },
+);
+
+it("clears a non-stale auto-settlement error once refresh shows the partner already confirmed", async () => {
+  vi.useFakeTimers();
+  const source = partnershipFixture(4);
+  source.playMode = "online";
+  source.phase = "scoring";
+  source.actorId = null;
+  const score = {
+    team: 0,
+    cards: 0,
+    debt: 0,
+    redThrees: 0,
+    redCredit: 0,
+    books: 500,
+    goingOut: 100,
+    total: 600,
+    canceled: [],
+    lostBooks: 0,
+    broken: [],
+    uncovered: 0,
+  };
+  source.scoring = {
+    team: 0,
+    debt: 0,
+    remaining: 0,
+    canceled: [],
+    usedPiles: [],
+    broken: [],
+    confirmed: false,
+    revision: 0,
+    reason: "You went out.",
+    confirmedSides: [],
+    debtBreakdown: [],
+    score,
+    options: [],
+  };
+  const result: Snapshot = {
+    ...source,
+    revision: 2,
+    token: "round-over",
+    phase: "round_over",
+    scoring: null,
+    history: [
+      { round: source.round, reason: source.scoring.reason, scores: [score] },
+    ],
+  };
+  vi.mocked(getRoom).mockResolvedValueOnce(source).mockResolvedValue(result);
+  vi.mocked(command).mockRejectedValueOnce(
+    new Error("Reconnecting to the table…"),
+  );
+  openRoom();
+  await act(async () => {});
+  expect(command).toHaveBeenCalledExactlyOnceWith(source, "score_confirm", {});
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Skip animation" }));
+  const sheet = screen.getByRole("dialog", { name: "Score sheet" });
+  expect(within(sheet).queryByRole("alert")).toBeNull();
+});
 
 it("automatically confirms round 1 scoring again after an in-place rematch", async () => {
   vi.useFakeTimers();

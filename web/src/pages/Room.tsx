@@ -172,6 +172,8 @@ export function Room() {
   const [scoringBoardHeight, setScoringBoardHeight] = useState(0);
   const [countedScoreKey, setCountedScoreKey] = useState("");
   const settlingScore = useRef("");
+  const autoScoreErrorKey = useRef("");
+  const [staleScoreKey, setStaleScoreKey] = useState("");
   const [removed, setRemoved] = useState(false);
   const refreshing = useRef<{
     code: string;
@@ -569,7 +571,10 @@ export function Room() {
             seat: null,
           },
         );
-        if (live.current && currentCode.current === code) setError("");
+        if (live.current && currentCode.current === code) {
+          autoScoreErrorKey.current = "";
+          setError("");
+        }
       }
       if (!live.current || currentCode.current !== code) return;
       accept(incoming);
@@ -583,6 +588,7 @@ export function Room() {
         }
         if (error instanceof GameApiError && error.code === "TABLE_IN_PROGRESS")
           navigate("/play", { replace: true });
+        autoScoreErrorKey.current = "";
         setError((error as Error).message);
       }
     } finally {
@@ -593,6 +599,8 @@ export function Room() {
     if (authLoading) return;
     live.current = true;
     settlingScore.current = "";
+    autoScoreErrorKey.current = "";
+    setStaleScoreKey("");
     setSnapshot(null);
     setError("");
     setRemoved(false);
@@ -856,7 +864,10 @@ export function Room() {
       )
     )
       return;
+    const autoScore = type === "score_auto" || type === "score_confirm";
+    const attemptedScoreKey = autoScore ? settlingScore.current : "";
     setBusy(true);
+    autoScoreErrorKey.current = "";
     setError("");
     try {
       if (type === "meld" || type === "pickup") {
@@ -889,10 +900,18 @@ export function Room() {
         sound.play("select");
     } catch (error) {
       if (type === "draw" || type === "red_three") drawMotion.cancel();
-      if (type === "score_auto" || type === "score_confirm")
-        settlingScore.current = "";
+      const staleAutoScore =
+        autoScore &&
+        error instanceof GameApiError &&
+        (error.code === "STALE_STATE" || error.status === 409);
       setLeavingScores(false);
-      setError((error as Error).message);
+      if (staleAutoScore) {
+        setStaleScoreKey(attemptedScoreKey);
+      } else {
+        if (autoScore) settlingScore.current = "";
+        autoScoreErrorKey.current = autoScore ? attemptedScoreKey : "";
+        setError((error as Error).message);
+      }
       void refresh();
     } finally {
       setBusy(false);
@@ -917,21 +936,40 @@ export function Room() {
       !tableMotion.blocking,
   );
   useEffect(() => {
-    if (snapshot?.phase !== "scoring") {
+    if (snapshot?.phase !== "scoring" || snapshot.scoring?.confirmed) {
       settlingScore.current = "";
+      setStaleScoreKey("");
+      if (autoScoreErrorKey.current) {
+        autoScoreErrorKey.current = "";
+        setError("");
+      }
       return;
     }
     if (!canSettleScore || !automaticScoreCommand) return;
+    const key = `${snapshot?.code}:${snapshot?.opening?.id ?? ""}:${snapshot?.round}:${snapshot?.viewerId}:${snapshot?.scoring?.revision}:${automaticScoreCommand}`;
+    if (autoScoreErrorKey.current && autoScoreErrorKey.current !== key) {
+      autoScoreErrorKey.current = "";
+      setError("");
+      return;
+    }
     if (error) {
       const retry = window.setTimeout(() => {
         settlingScore.current = "";
+        autoScoreErrorKey.current = "";
         setError("");
       }, 1500);
       return () => clearTimeout(retry);
     }
-    const key = `${snapshot?.code}:${snapshot?.opening?.id ?? ""}:${snapshot?.round}:${snapshot?.viewerId}:${snapshot?.scoring?.revision}:${automaticScoreCommand}`;
+    if (staleScoreKey === key) {
+      const retry = window.setTimeout(() => {
+        settlingScore.current = "";
+        setStaleScoreKey("");
+      }, 1500);
+      return () => clearTimeout(retry);
+    }
     if (settlingScore.current === key) return;
     settlingScore.current = key;
+    setStaleScoreKey("");
     void act(automaticScoreCommand);
   }, [
     canSettleScore,
@@ -942,7 +980,9 @@ export function Room() {
     snapshot?.round,
     snapshot?.viewerId,
     snapshot?.scoring?.revision,
+    snapshot?.scoring?.confirmed,
     error,
+    staleScoreKey,
   ]);
   function stage(meldId?: string) {
     if (!canStage || pickupStagingLocked) return;
@@ -1366,6 +1406,8 @@ export function Room() {
       : snapshot.phase === "choose" && viewer?.chosen;
     const dismissError = () => {
       settlingScore.current = "";
+      autoScoreErrorKey.current = "";
+      setStaleScoreKey("");
       setError("");
     };
     const errorAlert = error ? (
