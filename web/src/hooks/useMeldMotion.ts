@@ -58,7 +58,13 @@ export type MeldFlight = {
   boardHeight: number;
   viewedTeam?: number;
   divider?: number;
-  cards: { card: Card; from: CardPosition; to: CardPosition; meldId: string }[];
+  cards: {
+    card: Card;
+    from: CardPosition;
+    to: CardPosition;
+    meldId: string;
+    sourceId?: string;
+  }[];
 };
 const position = (element: Element): CardPosition => {
   const rect = element.getBoundingClientRect();
@@ -121,7 +127,11 @@ export function useMeldMotion(
       ),
   );
   const hiddenIds = new Set(
-    active ? flight!.cards.map(({ card }) => card.id) : [],
+    active
+      ? flight!.cards.flatMap(({ card, sourceId }) =>
+          sourceId ? [card.id, sourceId] : [card.id],
+        )
+      : [],
   );
   const snapshot =
     active && incoming
@@ -319,6 +329,7 @@ export function useMeldMotion(
               from,
               to: landingPosition(target),
               meldId: coverMeld.id,
+              sourceId: removed.id,
             });
           }
         }

@@ -832,11 +832,13 @@ def create_app(config=None):
     def unsubscribe(sid):
         watched = spectator_rooms.pop(sid, None)
         if watched:
-            leave_room(watched)
+            leave_room(watched, sid=sid)
         previous = subscriptions.pop(sid, None)
-        if previous and previous not in subscriptions.values():
-            presence(*previous, away=True)
-            schedule_lobby_disconnect(*previous)
+        if previous:
+            leave_room(previous[0], sid=sid)
+            if previous not in subscriptions.values():
+                presence(*previous, away=True)
+                schedule_lobby_disconnect(*previous)
 
     def schedule_lobby_disconnect(code, pid):
         row = db.session.get(Room, code)
@@ -901,7 +903,6 @@ def create_app(config=None):
                 subscription = (row.code, player["id"])
                 previous = subscriptions.get(request.sid)
                 if previous and previous != subscription:
-                    leave_room(previous[0])
                     unsubscribe(request.sid)
                 subscriptions[request.sid] = subscription
                 empty_lobbies.pop(row.code, None)

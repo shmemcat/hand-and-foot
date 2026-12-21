@@ -432,4 +432,33 @@ it("flies a cover-swapped card from hand when a new book swaps a same-rank cover
   const view = render(<Table snapshot={before} />);
   view.rerender(<Table snapshot={after} />);
   expect(view.container.querySelectorAll(".meld-card-flight")).toHaveLength(7);
+  for (const card of blackNines) {
+    expect(
+      view.container
+        .querySelector(`.hand-card[data-card-id="${card.id}"]`)
+        ?.getAttribute("data-meld-hidden"),
+    ).toBe("true");
+  }
+  expect(
+    view.container
+      .querySelector('.hand-card[data-card-id="keep-4"]')
+      ?.getAttribute("data-meld-hidden"),
+  ).toBe("false");
+  expect(
+    view.container
+      .querySelector(".closed-card-stack")
+      ?.getAttribute("data-meld-hidden"),
+  ).toBe("true");
+  act(() => vi.advanceTimersByTime(MELD_FLIGHT_MS));
+  expect(view.container.querySelector(".meld-flight-layer")).toBeNull();
+  expect(
+    view.container
+      .querySelector(".closed-card-stack")
+      ?.getAttribute("data-meld-hidden"),
+  ).toBe("false");
+  expect(
+    [...view.container.querySelectorAll<HTMLElement>(".hand-card")].map(
+      (node) => node.dataset.cardId,
+    ),
+  ).toEqual(["keep-4"]);
 });
