@@ -13,21 +13,21 @@
 :root {
   font-family: Figtree, Arial, sans-serif;
   color: #613a43;
-  background: #dfd3c3;
+  background: #e1ced3;
   font-synthesis: none;
-  --outer: #dfd3c3;
-  --panel: #f1e7d8;
+  --outer: #e1ced3;
+  --panel: #f3e6e9;
   --text: #613a43;
   --bold-text: var(--text);
   --muted: #825e62;
-  --emblem: #cfb7b5;
+  --emblem: #c6a2ac;
   --primary: #dcaaa2;
   --primary-shadow: #bb827d;
   --secondary: #c7aa6a;
   --secondary-shadow: #a48a4e;
-  --line: #d7c4b5;
-  --surface: #e9dccb;
-  --soft: #f8f0e5;
+  --line: #d1b4bc;
+  --surface: #e9d8dc;
+  --soft: #faf1f3;
   --card: #fffaf2;
   --red: #b43147;
   --button-text: #4b2730;

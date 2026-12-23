@@ -46,7 +46,7 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
       : "light";
     document
       .querySelector('meta[name="theme-color"]')
-      ?.setAttribute("content", preferences.dark ? "#2D2027" : "#DFD3C3");
+      ?.setAttribute("content", preferences.dark ? "#2D2027" : "#E1CED3");
   }, [preferences.dark]);
   const update = (patch: Partial<Preferences>) => {
     const next = { ...preferences, ...patch };
