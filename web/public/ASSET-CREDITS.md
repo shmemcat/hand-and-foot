@@ -7,7 +7,7 @@ Bitter by Huerta Tipográfica and Figtree by Erik Kennedy are self-hosted variab
 - https://github.com/google/fonts/tree/main/ofl/figtree
 
 ## Music and sound
-The seven jazz tracks are the existing licensed Golf rotation, copied without changes. Music by Alex Morgan on Pixabay:
+The ten jazz tracks are the existing licensed Golf rotation, copied without changes. Music by Alex Morgan on Pixabay:
 https://pixabay.com/users/alex-morgan-54692529/
 
 - Jazz Cocktail Bar Music — `backgroundmusic.mp3`
@@ -17,6 +17,9 @@ https://pixabay.com/users/alex-morgan-54692529/
 - Cocktail Jazz — `alex-morgan-cocktail-jazz-556233.mp3`
 - Jazz Cocktail Lounge Music — `alex-morgan-jazz-cocktail-lounge-music-556246.mp3`
 - Jazz Rainy Lounge Music — `alex-morgan-jazz-rainy-lounge-music-556235.mp3`
+- Saxophone Jazz Restaurant — `alex-morgan-saxophone-jazz-restaurant-567542.mp3`
+- Saxophone Jazz Coffee Shop — `alex-morgan-saxophone-jazz-coffee-shop-567545.mp3`
+- Saxophone Jazz Study Session — `alex-morgan-saxophone-jazz-study-session-567544.mp3`
 
 Sound effects are copied from the sister Golf game's sound library.
 

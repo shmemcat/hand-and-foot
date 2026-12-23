@@ -70,6 +70,9 @@ const musicSources = [
   "/sounds/alex-morgan-cocktail-jazz-556233.mp3",
   "/sounds/alex-morgan-jazz-cocktail-lounge-music-556246.mp3",
   "/sounds/alex-morgan-jazz-rainy-lounge-music-556235.mp3",
+  "/sounds/alex-morgan-saxophone-jazz-restaurant-567542.mp3",
+  "/sounds/alex-morgan-saxophone-jazz-coffee-shop-567545.mp3",
+  "/sounds/alex-morgan-saxophone-jazz-study-session-567544.mp3",
 ];
 const finishTrack = () => {
   const current = tracks.at(-1)!;
@@ -250,7 +253,7 @@ describe("Shuffled music playlist", () => {
     expect(tracks[0].unload).toHaveBeenCalledOnce();
   });
 
-  it("plays all seven tracks once per round, then reshuffles and keeps playing", () => {
+  it("plays all ten tracks once per round, then reshuffles and keeps playing", () => {
     const random = vi.spyOn(Math, "random").mockReturnValue(0.999);
     writeStorage("handandfoot.music.v1", true);
     renderSound();
@@ -270,7 +273,7 @@ describe("Shuffled music playlist", () => {
     expect([...secondRound].sort()).toEqual([...musicSources].sort());
     expect(secondRound).not.toEqual(firstRound);
     expect(secondRound[0]).not.toBe(firstRound.at(-1));
-    expect(tracks).toHaveLength(14);
+    expect(tracks).toHaveLength(20);
     for (const track of tracks) expect(track.play).toHaveBeenCalledOnce();
     for (const track of tracks.slice(0, -1)) {
       expect(track.unload).toHaveBeenCalledOnce();
