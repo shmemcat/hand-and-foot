@@ -36,7 +36,7 @@ def register_cleanup(app, lock, announce, disconnect_principal=None):
         except UnicodeEncodeError:
             authorized = False
         if len(expected) < 32 or request.headers.get("X-Cards-Service") != "accounts" or not authorized:
-            return jsonify(error="Not authorized"), 403
+            return jsonify(error="Not authorized"), 401
         value = request.get_json(silent=True)
         if (not isinstance(value, dict) or type(value.get("user_id")) is not int
                 or not 0 < value["user_id"] < 2**63

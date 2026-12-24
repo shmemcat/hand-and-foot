@@ -154,3 +154,15 @@ def test_recovered_connection_does_not_cache_identity_across_requests(transport)
         assert accounts.cookie_user() is None
         assert not accounts.valid_csrf()
     assert transport.open.call_count == 3
+
+
+def test_localhost_dev_valid_origin_range():
+    accounts = provider()
+    app = Flask(__name__)
+    app.config["CARDS_PUBLIC_URL"] = "http://localhost:3000"
+    with app.test_request_context(headers={"Origin": "http://localhost:3019"}):
+        assert accounts.valid_origin() is True
+    with app.test_request_context(headers={"Origin": "http://127.0.0.1:3006"}):
+        assert accounts.valid_origin() is True
+    with app.test_request_context(headers={"Origin": "http://localhost:3020"}):
+        assert accounts.valid_origin() is False

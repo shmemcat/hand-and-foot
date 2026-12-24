@@ -39,7 +39,7 @@ def standings(category, accounts, lock=None):
 
     def ranked(counts):
         visible = [(profiles[uid], wins) for uid, wins in counts.items()
-                   if uid in profiles and uid not in deleted]
+                   if uid in profiles and profiles[uid].email_verified and uid not in deleted]
         visible.sort(key=lambda item: (-item[1], item[0].username.lower(), item[0].id))
         return [{"rank": rank, "username": user.username, "profile_icon": user.profile_icon, "games_won": wins}
                 for rank, (user, wins) in enumerate(visible[:10], 1)]
@@ -73,7 +73,8 @@ def achievement_rankings(accounts, lock=None):
     counts = {uid: achievement_count(summarize(results[uid], unlocks[uid])) for uid in results.keys() | unlocks.keys()}
     profiles = accounts.public_profiles([uid for uid, count in counts.items() if count > 0])
     deleted = {row.user_id for row in DeletedAccount.query.all()}
-    visible = [(profiles[uid], count) for uid, count in counts.items() if count > 0 and uid in profiles and uid not in deleted]
+    visible = [(profiles[uid], count) for uid, count in counts.items()
+               if count > 0 and uid in profiles and profiles[uid].email_verified and uid not in deleted]
     visible.sort(key=lambda item: (-item[1], item[0].username.lower(), item[0].id))
     return [{"rank": i + 1, "username": p.username, "profile_icon": p.profile_icon, "achievement_count": count}
             for i, (p, count) in enumerate(visible[:10])]

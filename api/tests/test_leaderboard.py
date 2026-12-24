@@ -90,3 +90,24 @@ def test_achievement_top_ten_combines_modes_and_includes_settings_only(app):
     assert not {"Player1", "Player2"} & {row["username"] for row in rows}
     app.extensions["accounts"].unavailable = True
     assert app.test_client().get(ROOT + "/leaderboard?mode=achievements").status_code == 503
+
+
+def test_unverified_accounts_are_excluded_from_all_leaderboards(app):
+    month = datetime.now(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
+    for uid in (1, 2):
+        for mode in ("practice", "online"):
+            record(app, uid, at=month, mode=mode)
+            record(app, uid, at=month - 1, mode=mode)
+    with app.app_context():
+        for uid in (1, 2):
+            db.session.add(AchievementUnlock(user_id=uid, achievement_id="geezer"))
+        db.session.commit()
+    app.extensions["accounts"].unverified.add("2")
+    client = app.test_client()
+    for category in ("medium", "multiplayer"):
+        data = client.get(f"{ROOT}/leaderboard?category={category}").json
+        assert [row["username"] for row in data["monthly"]] == ["Player1"]
+        assert [row["username"] for row in data["all_time"]] == ["Player1"]
+    ach = client.get(f"{ROOT}/leaderboard?category=achievements").json
+    assert ach["monthly"] == []
+    assert [row["username"] for row in ach["all_time"]] == ["Player1"]

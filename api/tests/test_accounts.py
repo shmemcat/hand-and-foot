@@ -12,6 +12,7 @@ from test_service import client, create, move
 class Accounts:
     def __init__(self):
         self.revoked = set()
+        self.unverified = set()
         self.unavailable = False
         self.app = None
         self.card_backs = {}
@@ -28,13 +29,13 @@ class Accounts:
             raise AccountsUnavailable()
         if value in self.revoked:
             return None
-        return AccountIdentity(int(value), "Player" + value, "cat", True, self.card_backs.get(value, "single-leaves"))
+        return AccountIdentity(int(value), "Player" + value, "cat", value not in self.unverified, self.card_backs.get(value, "single-leaves"))
 
     def public_profiles(self, ids):
         assert not self.app.extensions["room_lock"]._is_owned()
         if self.unavailable:
             raise AccountsUnavailable()
-        return {uid: AccountIdentity(uid, "Player" + str(uid), "cat", True) for uid in ids if str(uid) not in self.revoked}
+        return {uid: AccountIdentity(uid, "Player" + str(uid), "cat", str(uid) not in self.unverified) for uid in ids if str(uid) not in self.revoked}
 
 
 @pytest.fixture
@@ -176,7 +177,7 @@ def test_private_deletion_scrubs_and_fences_stale_requests(app):
         db.session.commit()
     endpoint = "/_internal/games/v1/handandfoot/delete-user"
     payload = {"user_id": 1, "request_id": uuid.uuid4().hex}
-    assert http.post(endpoint, json=payload).status_code == 403
+    assert http.post(endpoint, json=payload).status_code == 401
     auth = {"X-Cards-Service": "accounts", "Authorization": "Bearer " + "callback-key-" * 4}
     for _ in range(2):
         result = http.post(endpoint, headers=auth, json=payload)

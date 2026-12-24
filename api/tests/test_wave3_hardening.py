@@ -360,7 +360,7 @@ def test_socket_connect_missing_auth_skips_http_rate_limit_and_handles_non_ascii
     )
     assert not exhausted.is_connected(NAMESPACE)
 
-    # Non-ASCII CSRF header and non-ASCII internal Authorization token return 403, not 500 TypeError.
+    # Non-ASCII CSRF header returns 403 and non-ASCII internal Authorization token returns 401, not 500 TypeError.
     fresh_app = make_app(tmp_path, "non_ascii.sqlite", GAME_ACCOUNT_TOKENS={"handandfoot": "k" * 32})
     fresh_http = fresh_app.test_client()
     fresh_http.get(ROOT + "/session")
@@ -376,4 +376,4 @@ def test_socket_connect_missing_auth_skips_http_rate_limit_and_handles_non_ascii
         headers={"X-Cards-Service": "accounts", "Authorization": "Bearer é"},
         json={"user_id": 1, "request_id": "a" * 32},
     )
-    assert bad_cleanup.status_code == 403
+    assert bad_cleanup.status_code == 401
