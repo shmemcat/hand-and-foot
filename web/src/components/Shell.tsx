@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { useSound } from "../context/SoundContext";
-import { ArtistSignature, Book, Icon } from "./Icons";
+import { ArtistSignature, Icon, NavBook } from "./Icons";
 import { cardsHome } from "../lib/links";
 import { useAuth } from "../context/AuthContext";
 import { ProfileIcon } from "./ProfileIcon";
@@ -80,7 +80,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
           <span />
         ) : (
           <Link to="/" className="brand" aria-label="Hand and Foot home">
-            <Book />
+            <NavBook />
             <span>HAND &amp; FOOT</span>
           </Link>
         )}
