@@ -166,3 +166,37 @@ def test_localhost_dev_valid_origin_range():
         assert accounts.valid_origin() is True
     with app.test_request_context(headers={"Origin": "http://localhost:3020"}):
         assert accounts.valid_origin() is False
+
+
+def test_secure_and_host_session_cookies_are_recognized(transport, tmp_path):
+    transport.open.side_effect = [response(STATE), response(STATE), response(STATE)]
+    accounts = provider()
+    app = Flask(__name__)
+    app.config["CARDS_COOKIE_SECURE"] = True
+
+    with app.test_request_context(headers={"Cookie": "__Secure-cards_session=s1"}):
+        assert accounts.cookie_user().id == 17
+    with app.test_request_context(headers={"Cookie": "__Host-cards_session=s2"}):
+        assert accounts.cookie_user().id == 17
+    with app.test_request_context(headers={"Cookie": "cards_session=s3"}):
+        assert accounts.cookie_user() is None
+    assert transport.open.call_count == 2
+
+    app.config["CARDS_COOKIE_NAME"] = "cards_session_3000"
+    with app.test_request_context(headers={"Cookie": "__Secure-cards_session=s1"}):
+        assert accounts.cookie_user() is None
+    with app.test_request_context(headers={"Cookie": "cards_session_3000=s4"}):
+        assert accounts.cookie_user().id == 17
+    assert transport.open.call_count == 3
+
+    standalone = create_app(dict(
+        TESTING=True,
+        START_WORKER=False,
+        SECRET_KEY="test-secret-" * 4,
+        SQLALCHEMY_DATABASE_URI=f"sqlite:///{tmp_path / 'standalone.sqlite'}",
+        CARDS_ACCOUNTS_URL="",
+    ))
+    http = standalone.test_client()
+    http.set_cookie("__Secure-cards_session", "opaque-private-session")
+    result = http.get(ROOT + "/active")
+    assert result.status_code == 503 and result.json["code"] == "ACCOUNTS_UNAVAILABLE"

@@ -176,7 +176,11 @@ def create_app(config=None):
             accounts.refresh()
             user = accounts.cookie_user()
         else:
-            if request.cookies.get("cards_session") or request.cookies.get("__Host-cards_session"):
+            if (
+                request.cookies.get("cards_session")
+                or request.cookies.get("__Host-cards_session")
+                or request.cookies.get("__Secure-cards_session")
+            ):
                 raise AccountsUnavailable("Shared accounts are not configured for this game.")
             user = None
         request.environ["handandfoot.user"] = user
