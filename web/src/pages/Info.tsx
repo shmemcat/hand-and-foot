@@ -352,9 +352,13 @@ export function About() {
           <a className="cards-link" href="https://cards.shmem.dev/euchre/">
             Euchre
           </a>
-          , and{" "}
+          ,{" "}
           <a className="cards-link" href="https://cards.shmem.dev/golf/">
             Golf
+          </a>
+          , and{" "}
+          <a className="cards-link" href="https://cards.shmem.dev/blackjack/">
+            Blackjack
           </a>
           . Find the code on my{" "}
           <a
