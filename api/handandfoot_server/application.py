@@ -15,6 +15,7 @@ from flask_socketio import ConnectionRefusedError as SocketConnectionRefusedErro
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from werkzeug.middleware.proxy_fix import ProxyFix
+from wsproto.utilities import ProtocolError as WebSocketProtocolError
 from . import bots, engine, scoring, lobby
 from .lifecycle import depart, players
 from .models import AchievementUnlock, DeletedAccount, MatchResult, Receipt, Room, db
@@ -157,7 +158,26 @@ def create_app(config=None):
                     eio.sockets.pop(eio_sid, None)
         socketio.server.environ.pop(eio_sid, None)
 
+    def _bad_websocket_request(message="Invalid websocket upgrade"):
+        bad = eio._bad_request(message)
+        bad["headers"] = [
+            *bad["headers"],
+            ("Cache-Control", "no-store"),
+            ("X-Content-Type-Options", "nosniff"),
+        ]
+        return bad
+
+    def _has_websocket_upgrade_headers(environ):
+        upgrade = (environ.get("HTTP_UPGRADE") or "").strip().lower()
+        connections = [
+            part.strip().lower()
+            for part in (environ.get("HTTP_CONNECTION") or "").split(",")
+        ]
+        return upgrade == "websocket" and "upgrade" in connections
+
     def _guarded_eio_handle_connect(environ, start_response, transport, jsonp_index=None):
+        if transport == "websocket" and not _has_websocket_upgrade_headers(environ):
+            return _bad_websocket_request()
         with lock:
             _prune_closed_eio_sockets()
             test_only_active = sum(
@@ -178,18 +198,36 @@ def create_app(config=None):
                     }).encode("utf-8"),
                 }
             eio_pending[0] += 1
-        eio_connect_state.reserved = True
+            eio_connect_state.reserved = True
+            eio_connect_state.eio_sid = None
+        failed = False
         try:
             return orig_eio_handle_connect(environ, start_response, transport, jsonp_index=jsonp_index)
+        except WebSocketProtocolError:
+            failed = True
+            if transport == "websocket":
+                return _bad_websocket_request()
+            raise
+        except BaseException:
+            failed = True
+            raise
         finally:
+            eio_sid = getattr(eio_connect_state, "eio_sid", None)
+            eio_connect_state.eio_sid = None
             if getattr(eio_connect_state, "reserved", False):
                 eio_connect_state.reserved = False
                 with lock:
                     eio_pending[0] = max(0, eio_pending[0] - 1)
+            if eio_sid is not None and (transport == "websocket" or failed):
+                with lock:
+                    still_tracked = eio_sid in eio.sockets or eio_sid in socketio.server.environ
+                if still_tracked:
+                    _close_eio_session(eio_sid)
 
     def _guarded_eio_connect(eio_sid, environ):
         if getattr(eio_connect_state, "reserved", False):
             eio_connect_state.reserved = False
+            eio_connect_state.eio_sid = eio_sid
             with lock:
                 eio_pending[0] = max(0, eio_pending[0] - 1)
         return orig_eio_connect(eio_sid, environ)
