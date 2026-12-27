@@ -1,7 +1,9 @@
 """Wave 3 hardening, scaling, query filtering, and optimization regression tests."""
 
 import copy
+import json
 from pathlib import Path
+import threading
 import time
 import uuid
 
@@ -496,3 +498,189 @@ def test_account_and_user_state_use_flask_g_without_mutating_request_environ(tmp
 
     assert "cards.remote_accounts" not in shared_environ
     assert "handandfoot.user" not in shared_environ
+
+
+def _eio_open(http, headers=None):
+    res = http.get(
+        "/hand-and-foot/socket.io/?EIO=4&transport=polling",
+        headers=headers or {"Origin": "http://127.0.0.1:3004"},
+    )
+    if res.status_code != 200:
+        return res, None
+    body = res.get_data(as_text=True)
+    first_packet = body.split("\x1e", 1)[0]
+    assert first_packet.startswith("0")
+    payload = json.loads(first_packet[1:])
+    return res, payload["sid"]
+
+
+def _eio_send(http, sid, packet_text, headers=None):
+    return http.post(
+        f"/hand-and-foot/socket.io/?EIO=4&transport=polling&sid={sid}",
+        data=packet_text,
+        content_type="text/plain; charset=UTF-8",
+        headers=headers or {"Origin": "http://127.0.0.1:3004"},
+    )
+
+
+def test_default_and_unknown_namespaces_rejected_and_eio_session_closed(tmp_path):
+    app = make_app(tmp_path, "default_ns.sqlite", MAX_SOCKET_CONNECTIONS=2)
+    socketio = app.extensions["socketio"]
+    eio = socketio.server.eio
+    active = app.extensions["active_sockets"]
+    try:
+        http, headers = client(app)
+
+        # Default "/" namespace via SocketIOTestClient is explicitly rejected.
+        default_sock = socketio.test_client(app, flask_test_client=http, headers={"Origin": "http://127.0.0.1:3004"})
+        assert not default_sock.is_connected("/")
+        assert not default_sock.is_connected(NAMESPACE)
+        assert active == set()
+        assert len(eio.sockets) == 0
+
+        # Raw Engine.IO handshake followed by Socket.IO CONNECT to "/" closes eio_sid immediately.
+        res, sid_default = _eio_open(http)
+        assert res.status_code == 200
+        assert len(eio.sockets) == 1
+        assert _eio_send(http, sid_default, "40").status_code == 200
+        assert len(eio.sockets) == 0
+        assert sid_default not in socketio.server.environ
+        assert active == set()
+        assert http.get(f"/hand-and-foot/socket.io/?EIO=4&transport=polling&sid={sid_default}").status_code == 400
+
+        # Unknown namespace connect also rejects and tears down the Engine.IO session.
+        res, sid_unknown = _eio_open(http)
+        assert res.status_code == 200
+        assert _eio_send(http, sid_unknown, "40/other").status_code == 200
+        assert len(eio.sockets) == 0
+        assert sid_unknown not in socketio.server.environ
+
+        # Rejected /hand-and-foot connect (missing CSRF) also tears down the Engine.IO session.
+        res, sid_bad_auth = _eio_open(http)
+        assert res.status_code == 200
+        assert _eio_send(http, sid_bad_auth, f"40{NAMESPACE},{{}}").status_code == 200
+        assert len(eio.sockets) == 0
+        assert sid_bad_auth not in socketio.server.environ
+        assert active == set()
+
+        # A valid /hand-and-foot connection stays open even if the client probes "/" on the same eio_sid.
+        res, sid_valid = _eio_open(http)
+        assert res.status_code == 200
+        auth_json = json.dumps({"csrf": headers["X-Handandfoot-CSRF"]})
+        assert _eio_send(http, sid_valid, f"40{NAMESPACE},{auth_json}").status_code == 200
+        assert len(eio.sockets) == 1
+        assert len(active) == 1
+        assert socketio.server.manager.sid_from_eio_sid(sid_valid, NAMESPACE) is not None
+
+        assert _eio_send(http, sid_valid, "40").status_code == 200
+        assert socketio.server.manager.sid_from_eio_sid(sid_valid, "/") is None
+        assert socketio.server.manager.sid_from_eio_sid(sid_valid, NAMESPACE) is not None
+        assert len(eio.sockets) == 1
+        assert len(active) == 1
+
+        # Clean Engine.IO close tears down both layers.
+        assert _eio_send(http, sid_valid, "1").status_code == 200
+        assert len(eio.sockets) == 0
+        assert len(active) == 0
+    finally:
+        socketio.server.shutdown()
+
+
+def test_engineio_layer_enforces_max_socket_connections_and_blocks_excess_handshakes(tmp_path):
+    app = make_app(tmp_path, "eio_cap.sqlite", MAX_SOCKET_CONNECTIONS=1)
+    socketio = app.extensions["socketio"]
+    eio = socketio.server.eio
+    active = app.extensions["active_sockets"]
+    try:
+        http, headers = client(app)
+
+        # Attack 1: idle raw Engine.IO handshake without sending 40/hand-and-foot consumes the single slot.
+        res1, sid1 = _eio_open(http)
+        assert res1.status_code == 200
+        assert len(eio.sockets) == 1
+        assert len(active) == 0
+
+        # Additional polling handshake is rejected with HTTP 503 before creating an Engine.IO session.
+        res2, sid2 = _eio_open(http)
+        assert res2.status_code == 503
+        assert sid2 is None
+        assert res2.get_json()["code"] == "SOCKET_CAPACITY"
+        assert len(eio.sockets) == 1
+
+        # Additional direct WebSocket handshake is also rejected with HTTP 503 before upgrading.
+        ws_res = http.get(
+            "/hand-and-foot/socket.io/?EIO=4&transport=websocket",
+            headers={
+                "Origin": "http://127.0.0.1:3004",
+                "Upgrade": "websocket",
+                "Connection": "Upgrade",
+            },
+        )
+        assert ws_res.status_code == 503
+        assert ws_res.get_json()["code"] == "SOCKET_CAPACITY"
+        assert len(eio.sockets) == 1
+
+        # HTTP health and API endpoints remain responsive while sockets are at capacity.
+        assert http.get("/ready").status_code == 200
+        assert http.get(ROOT + "/session").status_code == 200
+
+        # Attack 2: rejected namespace connect on sid1 immediately closes sid1 and frees capacity.
+        assert _eio_send(http, sid1, f"40{NAMESPACE},{{}}").status_code == 200
+        assert len(eio.sockets) == 0
+        assert len(active) == 0
+
+        # Legitimate client can now connect and holds the single Engine.IO + namespace slot.
+        res3, sid3 = _eio_open(http)
+        assert res3.status_code == 200
+        auth_json = json.dumps({"csrf": headers["X-Handandfoot-CSRF"]})
+        assert _eio_send(http, sid3, f"40{NAMESPACE},{auth_json}").status_code == 200
+        assert len(eio.sockets) == 1
+        assert len(active) == 1
+
+        # Excess handshake while legitimate client is connected returns 503 and never grows eio.sockets.
+        res4, sid4 = _eio_open(http)
+        assert res4.status_code == 503
+        assert sid4 is None
+        assert len(eio.sockets) == 1
+
+        # Closing sid3 releases the slot.
+        assert _eio_send(http, sid3, "1").status_code == 200
+        assert len(eio.sockets) == 0
+        assert len(active) == 0
+
+        res5, sid5 = _eio_open(http)
+        assert res5.status_code == 200
+        assert len(eio.sockets) == 1
+        assert _eio_send(http, sid5, "1").status_code == 200
+        assert len(eio.sockets) == 0
+    finally:
+        socketio.server.shutdown()
+
+
+def test_engineio_cap_is_enforced_under_concurrent_handshakes(tmp_path):
+    app = make_app(tmp_path, "eio_concurrent.sqlite", MAX_SOCKET_CONNECTIONS=2)
+    socketio = app.extensions["socketio"]
+    eio = socketio.server.eio
+    barrier = threading.Barrier(6)
+    statuses = []
+    status_lock = threading.Lock()
+
+    def attempt():
+        local_client = app.test_client()
+        barrier.wait()
+        res, _ = _eio_open(local_client)
+        with status_lock:
+            statuses.append(res.status_code)
+
+    try:
+        threads = [threading.Thread(target=attempt) for _ in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert statuses.count(200) == 2
+        assert statuses.count(503) == 4
+        assert len(eio.sockets) == 2
+    finally:
+        socketio.server.shutdown()

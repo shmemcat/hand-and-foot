@@ -106,7 +106,7 @@ def create_app(config=None):
     db.init_app(app)
     socketio = SocketIO(app, path="/hand-and-foot/socket.io", async_mode="threading",
                         cors_allowed_origins=app.config["ALLOWED_ORIGINS"], manage_session=False,
-                        max_http_buffer_size=32768)
+                        max_http_buffer_size=32768, namespaces=[NAMESPACE])
     if hops:
         app.wsgi_app = ProxyFix(app.wsgi_app, x_for=hops)
     app.extensions["socketio"] = socketio
@@ -130,6 +130,95 @@ def create_app(config=None):
     empty_lobbies = {}
     lobby_departures = {}
     next_storage_cleanup = [time.monotonic() + CLEANUP_INTERVAL_SECONDS]
+
+    eio = socketio.server.eio
+    eio_pending = [0]
+    eio_connect_state = threading.local()
+    orig_eio_handle_connect = eio._handle_connect
+    orig_eio_connect = eio.handlers["connect"]
+    orig_eio_disconnect = eio.handlers["disconnect"]
+    orig_sio_handle_connect = socketio.server._handle_connect
+
+    def _prune_closed_eio_sockets():
+        for eio_sid, eio_sock in list(eio.sockets.items()):
+            if getattr(eio_sock, "closed", False):
+                eio.sockets.pop(eio_sid, None)
+
+    def _close_eio_session(eio_sid):
+        with lock:
+            eio_sock = eio.sockets.get(eio_sid)
+        if eio_sock is not None:
+            try:
+                eio_sock.close(wait=False, abort=True, reason=eio.reason.SERVER_DISCONNECT)
+            except Exception:
+                app.logger.debug("Engine.IO close skipped for %s", eio_sid, exc_info=True)
+            with lock:
+                if eio.sockets.get(eio_sid) is eio_sock:
+                    eio.sockets.pop(eio_sid, None)
+        socketio.server.environ.pop(eio_sid, None)
+
+    def _guarded_eio_handle_connect(environ, start_response, transport, jsonp_index=None):
+        with lock:
+            _prune_closed_eio_sockets()
+            test_only_active = sum(
+                1 for sid in active_sockets
+                if socketio.server.manager.eio_sid_from_sid(sid, NAMESPACE) not in eio.sockets
+            )
+            if len(eio.sockets) + eio_pending[0] + test_only_active >= app.config["MAX_SOCKET_CONNECTIONS"]:
+                return {
+                    "status": "503 Service Unavailable",
+                    "headers": [
+                        ("Content-Type", "application/json"),
+                        ("Cache-Control", "no-store"),
+                        ("X-Content-Type-Options", "nosniff"),
+                    ],
+                    "response": json.dumps({
+                        "error": "The table server is busy. Please try again.",
+                        "code": "SOCKET_CAPACITY",
+                    }).encode("utf-8"),
+                }
+            eio_pending[0] += 1
+        eio_connect_state.reserved = True
+        try:
+            return orig_eio_handle_connect(environ, start_response, transport, jsonp_index=jsonp_index)
+        finally:
+            if getattr(eio_connect_state, "reserved", False):
+                eio_connect_state.reserved = False
+                with lock:
+                    eio_pending[0] = max(0, eio_pending[0] - 1)
+
+    def _guarded_eio_connect(eio_sid, environ):
+        if getattr(eio_connect_state, "reserved", False):
+            eio_connect_state.reserved = False
+            with lock:
+                eio_pending[0] = max(0, eio_pending[0] - 1)
+        return orig_eio_connect(eio_sid, environ)
+
+    def _guarded_eio_disconnect(eio_sid, reason=None):
+        try:
+            return orig_eio_disconnect(eio_sid, reason)
+        finally:
+            with lock:
+                eio.sockets.pop(eio_sid, None)
+
+    def _guarded_sio_handle_connect(eio_sid, namespace, data):
+        if eio_sid not in socketio.server.environ:
+            return
+        orig_sio_handle_connect(eio_sid, namespace, data)
+        ns = namespace or "/"
+        manager = socketio.server.manager
+        if manager.sid_from_eio_sid(eio_sid, ns) is None:
+            has_other_namespace = any(
+                manager.sid_from_eio_sid(eio_sid, other_ns) is not None
+                for other_ns in list(manager.get_namespaces())
+            )
+            if not has_other_namespace:
+                _close_eio_session(eio_sid)
+
+    eio._handle_connect = _guarded_eio_handle_connect
+    eio.on("connect", _guarded_eio_connect)
+    eio.on("disconnect", _guarded_eio_disconnect)
+    socketio.server._handle_connect = _guarded_sio_handle_connect
 
     def cleanup_storage(now=None):
         with lock:
@@ -816,6 +905,10 @@ def create_app(config=None):
                 raise ValueError("Choose Against Bots, Multiplayer, or Achievements.")
             category = {"practice": "medium", "online": "multiplayer", "achievements": "achievements"}[mode]
         return jsonify(standings(category, accounts, lock))
+
+    @socketio.on("connect", namespace="/")
+    def reject_default_namespace(auth=None):
+        return False
 
     @socketio.on("connect", namespace=NAMESPACE)
     def socket_connect(auth):
