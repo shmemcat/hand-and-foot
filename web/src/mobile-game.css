@@ -28,8 +28,8 @@
     background: var(--panel);
   }
   .site-frame:has(.mobile-game, .opening-board) .site-nav .brand > svg {
-    width: 24px;
     height: 24px;
+    width: auto;
   }
   .site-frame.table-frame:has(.mobile-game, .opening-board) > main {
     display: block;

@@ -125,8 +125,8 @@ a {
   letter-spacing: 0.5px;
 }
 .brand > svg {
-  width: 23px;
-  height: 23px;
+  height: 15px;
+  width: auto;
   color: var(--primary);
 }
 .brand,
@@ -1297,8 +1297,8 @@ a {
     display: none;
   }
   .site-nav .brand > svg {
-    width: 24px;
     height: 24px;
+    width: auto;
   }
   .site-frame .site-nav {
     width: 100%;
