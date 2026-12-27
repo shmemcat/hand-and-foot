@@ -1,6 +1,7 @@
 """Wave 3 hardening, scaling, query filtering, and optimization regression tests."""
 
 import copy
+from pathlib import Path
 import time
 import uuid
 
@@ -13,6 +14,7 @@ from handandfoot_server import engine
 from handandfoot_server.account_contracts import AccountIdentity
 from handandfoot_server.application import (
     LAST_SEEN_WRITE_INTERVAL,
+    MAX_SOCKET_CONNECTIONS,
     NAMESPACE,
     ROOT,
     SOCKET_RATE_LIMIT,
@@ -377,3 +379,120 @@ def test_socket_connect_missing_auth_skips_http_rate_limit_and_handles_non_ascii
         json={"user_id": 1, "request_id": "a" * 32},
     )
     assert bad_cleanup.status_code == 401
+
+
+def test_max_socket_connections_cap_and_dockerfile_thread_headroom(tmp_path, monkeypatch):
+    dockerfile = (Path(__file__).resolve().parents[1] / "Dockerfile").read_text(encoding="utf-8")
+    assert '"--threads", "128"' in dockerfile
+    assert MAX_SOCKET_CONNECTIONS == 96
+    assert 128 - MAX_SOCKET_CONNECTIONS >= 32
+
+    monkeypatch.setenv("HANDANDFOOT_MAX_SOCKET_CONNECTIONS", "7")
+    env_app = make_app(tmp_path, "env_cap.sqlite")
+    assert env_app.config["MAX_SOCKET_CONNECTIONS"] == 7
+    monkeypatch.delenv("HANDANDFOOT_MAX_SOCKET_CONNECTIONS")
+
+    for bad in (0, -1, True, False, "10"):
+        with pytest.raises(ValueError, match="MAX_SOCKET_CONNECTIONS"):
+            make_app(tmp_path, f"bad_cap_{bad}.sqlite", MAX_SOCKET_CONNECTIONS=bad)
+
+    app = make_app(tmp_path, "socket_cap.sqlite", MAX_SOCKET_CONNECTIONS=2)
+    http, headers = client(app)
+    socketio = app.extensions["socketio"]
+    active = app.extensions["active_sockets"]
+
+    def connect(auth=None):
+        return socketio.test_client(
+            app,
+            namespace=NAMESPACE,
+            flask_test_client=http,
+            auth={"csrf": headers["X-Handandfoot-CSRF"]} if auth is None else auth,
+            headers={"Origin": "http://127.0.0.1:3004"},
+        )
+
+    first = connect()
+    second = connect()
+    assert first.is_connected(NAMESPACE)
+    assert second.is_connected(NAMESPACE)
+    assert len(active) == 2
+
+    # Excess connections are rejected cleanly while HTTP endpoints remain responsive.
+    third = connect()
+    assert not third.is_connected(NAMESPACE)
+    assert len(active) == 2
+    assert http.get("/ready").status_code == 200
+    assert http.get(ROOT + "/session").status_code == 200
+    assert http.get(ROOT + "/active").status_code == 200
+
+    # Disconnecting frees a slot; failed auth attempts must not leak a slot.
+    first.disconnect(namespace=NAMESPACE)
+    assert len(active) == 1
+
+    rejected = connect(auth={})
+    assert not rejected.is_connected(NAMESPACE)
+    assert len(active) == 1
+
+    fourth = connect()
+    assert fourth.is_connected(NAMESPACE)
+    assert len(active) == 2
+
+    second.disconnect(namespace=NAMESPACE)
+    fourth.disconnect(namespace=NAMESPACE)
+    assert len(active) == 0
+
+
+def test_account_and_user_state_use_flask_g_without_mutating_request_environ(tmp_path):
+    from flask import request as flask_request
+    from handandfoot_server import account_remote
+
+    calls = 0
+
+    class CountingAccounts(account_remote.RemoteAccounts):
+        def _call(self, path, data, browser=False):
+            nonlocal calls
+            calls += 1
+            return {
+                "version": 1,
+                "user": {
+                    "id": calls,
+                    "username": f"User{calls}",
+                    "profile_icon": "cat",
+                    "email_verified": True,
+                },
+                "session": {"csrf_token": f"csrf-{calls}"},
+                "valid_origin": True,
+                "valid_csrf": True,
+            }
+
+    accounts = CountingAccounts("http://127.0.0.1:5678", "handandfoot-game", "private-token-" * 4)
+    app = make_app(
+        tmp_path,
+        "flask_g.sqlite",
+        CARDS_COOKIE_SECURE=False,
+        ACCOUNTS_PROVIDER=accounts,
+        GAME_ACCOUNT_TOKENS={"handandfoot": "k" * 32},
+    )
+
+    shared_environ = {
+        "wsgi.url_scheme": "http",
+        "SERVER_NAME": "localhost",
+        "SERVER_PORT": "5104",
+        "REQUEST_METHOD": "GET",
+        "PATH_INFO": ROOT + "/session",
+        "HTTP_COOKIE": "cards_session=opaque-session",
+    }
+
+    with app.request_context(shared_environ):
+        assert accounts.cookie_user().id == 1
+        assert accounts.cookie_user().id == 1  # cached within the same request context
+        assert "cards.remote_accounts" not in flask_request.environ
+        assert "handandfoot.user" not in flask_request.environ
+
+    # A second event/request context reusing the exact same WSGI environ gets a fresh flask.g.
+    with app.request_context(shared_environ):
+        assert accounts.cookie_user().id == 2
+        assert "cards.remote_accounts" not in flask_request.environ
+        assert "handandfoot.user" not in flask_request.environ
+
+    assert "cards.remote_accounts" not in shared_environ
+    assert "handandfoot.user" not in shared_environ

@@ -10,8 +10,8 @@ import secrets
 import threading
 import time
 from urllib.parse import urlsplit
-from flask import Flask, jsonify, request, session
-from flask_socketio import SocketIO, join_room, leave_room
+from flask import Flask, g, jsonify, request, session
+from flask_socketio import ConnectionRefusedError as SocketConnectionRefusedError, SocketIO, join_room, leave_room
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -33,6 +33,7 @@ LOBBY_RECONNECT_SECONDS = 120
 LAST_SEEN_WRITE_INTERVAL = 30.0
 SOCKET_RATE_LIMIT = 100
 SOCKET_RATE_WINDOW = 10.0
+MAX_SOCKET_CONNECTIONS = int(os.environ.get("HANDANDFOOT_MAX_SOCKET_CONNECTIONS", "96"))
 HTTP_MUTATION_WINDOW = 60.0
 BOT_NAMES = ("Emily", "Nelson", "Maddie", "Tim", "Mary", "John", "Ariel", "Brad", "Kelly", "Sam")
 
@@ -63,6 +64,7 @@ def create_app(config=None):
         SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=os.environ.get("HANDANDFOOT_SECURE_COOKIE") == "1",
         MAX_CONTENT_LENGTH=32768, START_WORKER=True, BOT_INTERVAL=1.5,
         TRUSTED_PROXY_HOPS=int(os.environ.get("TRUSTED_PROXY_HOPS", "0")),
+        MAX_SOCKET_CONNECTIONS=int(os.environ.get("HANDANDFOOT_MAX_SOCKET_CONNECTIONS", str(MAX_SOCKET_CONNECTIONS))),
         HTTP_MUTATION_RATE_LIMIT=240,
         ALLOWED_ORIGINS=[value.strip() for value in os.environ.get("CORS_ORIGINS", "http://127.0.0.1:3004,http://localhost:3004,http://127.0.0.1:3000,http://localhost:3000,https://cards.shmem.dev").split(",") if value.strip()],
         CARDS_ACCOUNTS_URL=os.environ.get("CARDS_ACCOUNTS_URL", ""),
@@ -92,6 +94,9 @@ def create_app(config=None):
     hops = app.config["TRUSTED_PROXY_HOPS"]
     if type(hops) is not int or not 0 <= hops <= 3:
         raise ValueError("TRUSTED_PROXY_HOPS must be between 0 and 3.")
+    max_sockets = app.config["MAX_SOCKET_CONNECTIONS"]
+    if type(max_sockets) is not int or max_sockets < 1:
+        raise ValueError("MAX_SOCKET_CONNECTIONS must be a positive integer.")
     database_url = make_url(app.config["SQLALCHEMY_DATABASE_URI"])
     if database_url.drivername == "postgresql":
         database_url = database_url.set(drivername="postgresql+psycopg2")
@@ -115,6 +120,8 @@ def create_app(config=None):
     if accounts is not None and (not isinstance(callback, str) or len(callback) < 32):
         raise ValueError("Shared accounts require a separate strong Hand & Foot deletion callback token.")
     app.extensions["accounts"] = accounts
+    active_sockets = set()
+    app.extensions["active_sockets"] = active_sockets
     socket_actors = {}
     socket_limits = defaultdict(deque)
     http_limits = defaultdict(deque)
@@ -161,7 +168,7 @@ def create_app(config=None):
             db.session.commit()
 
     def actor():
-        user = request.environ.get("handandfoot.user")
+        user = getattr(g, "handandfoot_user", None)
         if user:
             if db.session.get(DeletedAccount, user.id):
                 raise PermissionError("This account is no longer available.")
@@ -183,7 +190,7 @@ def create_app(config=None):
             ):
                 raise AccountsUnavailable("Shared accounts are not configured for this game.")
             user = None
-        request.environ["handandfoot.user"] = user
+        g.handandfoot_user = user
         if not transfer:
             return actor()
         previous = session.get("account_owner")
@@ -219,7 +226,9 @@ def create_app(config=None):
                     announce(row.code, data["revision"])
                     for sid, principal in list(socket_actors.items()):
                         if principal == guest_key:
+                            active_sockets.discard(sid)
                             socket_actors.pop(sid, None)
+                            socket_limits.pop(sid, None)
                             socketio.server.disconnect(sid, namespace=NAMESPACE)
             if previous != current:
                 session["account_owner"] = current
@@ -231,7 +240,7 @@ def create_app(config=None):
             resolve_identity()
 
     def player_name(value):
-        user = request.environ.get("handandfoot.user")
+        user = getattr(g, "handandfoot_user", None)
         return user.username if user else clean_name(value)
 
     def check_http_rate_limit():
@@ -391,7 +400,9 @@ def create_app(config=None):
         with lock:
             sids = [sid for sid, actor_key in list(socket_actors.items()) if actor_key == principal]
             for sid in sids:
+                active_sockets.discard(sid)
                 socket_actors.pop(sid, None)
+                socket_limits.pop(sid, None)
                 spectator_rooms.pop(sid, None)
                 previous = subscriptions.pop(sid, None)
                 if previous:
@@ -415,7 +426,7 @@ def create_app(config=None):
 
     def new_player(name, key=None, *, bot=False):
         owner = int(key.split(":")[1]) if isinstance(key, str) and key.startswith("account:") else None
-        user = request.environ.get("handandfoot.user")
+        user = getattr(g, "handandfoot_user", None)
         return {"id": engine.uid(), "key": key, "accountId": owner, "profileIcon": user.profile_icon if user and owner == user.id else "user", "cardBack": user.handandfoot_card_back if user and owner == user.id else "single-leaves", "name": name, "bot": bot, "lastSeen": time.time(), "away": False, "utcOffsetMinutes": None if bot else utc_offset()}
 
     def start(data, *, fill_bots=True, rematch=False):
@@ -483,7 +494,7 @@ def create_app(config=None):
         actor()
         if "csrf" not in session:
             session["csrf"] = secrets.token_hex(32)
-        user = request.environ.get("handandfoot.user")
+        user = getattr(g, "handandfoot_user", None)
         return jsonify(csrf=session["csrf"], accountsConfigured=accounts is not None,
                        user={"id": str(user.id), "name": user.username, "profile_icon": user.profile_icon} if user else None)
 
@@ -598,7 +609,7 @@ def create_app(config=None):
             player = member(payload, key)
             if payload.get("_storage_pruned"):
                 return jsonify(projection(payload, key))
-            user = request.environ.get("handandfoot.user")
+            user = getattr(g, "handandfoot_user", None)
             card_back = user.handandfoot_card_back if user else "single-leaves"
             appearance_changed = player.get("cardBack", "single-leaves") != card_back
             offset = utc_offset() if not payload.get("game") else None
@@ -771,7 +782,7 @@ def create_app(config=None):
     @app.get(ROOT + "/achievements")
     def achievements():
         from .achievements import account_summary
-        if request.environ.get("handandfoot.user") is None:
+        if getattr(g, "handandfoot_user", None) is None:
             return jsonify(error="Sign in to see your statistics and achievements."), 401
         with lock:
             return jsonify(account_summary(actor()))
@@ -779,7 +790,7 @@ def create_app(config=None):
     @app.post(ROOT + "/achievements")
     def unlock_achievement():
         guard()
-        user = request.environ.get("handandfoot.user")
+        user = getattr(g, "handandfoot_user", None)
         if user is None:
             return jsonify(error="Sign in to save achievements."), 401
         values = body()
@@ -808,16 +819,30 @@ def create_app(config=None):
 
     @socketio.on("connect", namespace=NAMESPACE)
     def socket_connect(auth):
+        sid = request.sid
+        with lock:
+            if sid not in active_sockets and len(active_sockets) >= app.config["MAX_SOCKET_CONNECTIONS"]:
+                raise SocketConnectionRefusedError("The table server is busy. Please try again.")
+            active_sockets.add(sid)
         try:
             guard(auth.get("csrf") if isinstance(auth, dict) else None, socket=True)
-            socket_actors[request.sid] = resolve_identity()
-            return True
+            principal = resolve_identity()
         except (PermissionError, AccountsUnavailable):
+            with lock:
+                active_sockets.discard(sid)
             return False
+        except BaseException:
+            with lock:
+                active_sockets.discard(sid)
+            raise
+        with lock:
+            socket_actors[sid] = principal
+        return True
 
     @socketio.on("disconnect", namespace=NAMESPACE)
     def socket_disconnect(reason=None):
         with lock:
+            active_sockets.discard(request.sid)
             socket_actors.pop(request.sid, None)
             socket_limits.pop(request.sid, None)
             unsubscribe(request.sid)

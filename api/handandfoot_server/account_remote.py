@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
-from flask import current_app, has_request_context, request
+from flask import current_app, g, has_request_context, request
 from handandfoot_server.account_contracts import (
     AccountIdentity,
     AccountSession,
@@ -149,8 +149,15 @@ class RemoteAccounts:
             )
         return bool(request.cookies.get("cards_session"))
 
+    def _cache(self):
+        cache = getattr(g, "cards_remote_accounts", None)
+        if cache is None:
+            cache = {}
+            g.cards_remote_accounts = cache
+        return cache
+
     def _state(self):
-        cache = request.environ.setdefault("cards.remote_accounts", {})
+        cache = self._cache()
         if "session" not in cache:
             # Anonymous guests must remain playable during an accounts outage.
             if not self._has_session_cookie():
@@ -192,9 +199,7 @@ class RemoteAccounts:
         return AccountSession(value["csrf_token"]) if value else None
 
     def legacy_user(self, token):
-        cache = request.environ.setdefault("cards.remote_accounts", {}).setdefault(
-            "legacy", {}
-        )
+        cache = self._cache().setdefault("legacy", {})
         if token not in cache:
             try:
                 result = self._call("legacy", {"token": token})
@@ -250,8 +255,8 @@ class RemoteAccounts:
         return self._state()["valid_csrf"]
 
     def refresh(self):
-        if not request.environ.get("cards.account_event_primed"):
-            request.environ.pop("cards.remote_accounts", None)
+        if not getattr(g, "cards_account_event_primed", False):
+            g.pop("cards_remote_accounts", None)
 
     def delete_account(self, user_id, password):
         raise RuntimeError("Account mutations belong to the account service public API")
