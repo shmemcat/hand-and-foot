@@ -4424,3 +4424,231 @@ it("never renders the spectator box on practice tables", async () => {
   await screen.findByRole("region", { name: "Your private hand" });
   expect(screen.queryByRole("button", { name: /spectator/i })).toBeNull();
 });
+
+it("disconnects the room socket and stops polling when SEAT_REMOVED sets removed", async () => {
+  vi.useFakeTimers();
+  const handlers: Record<string, (payload?: unknown) => void> = {};
+  const disconnect = vi.fn();
+  ioMock.mockReturnValueOnce({
+    on: vi.fn((event: string, fn: (payload?: unknown) => void) => {
+      handlers[event] = fn;
+    }),
+    emit: vi.fn(),
+    disconnect,
+    connect: vi.fn(),
+    active: true,
+  });
+
+  const lobby = { ...fixture(), playMode: "online" as const, phase: "lobby" as const };
+  vi.mocked(getRoom).mockClear();
+  vi.mocked(getRoom)
+    .mockResolvedValueOnce(lobby)
+    .mockRejectedValueOnce(
+      new GameApiError("The host removed you from this lobby.", 403, "SEAT_REMOVED"),
+    );
+
+  await act(async () => openRoom());
+  expect(getRoom).toHaveBeenCalledTimes(1);
+
+  await act(async () => {
+    handlers["handandfoot:updated"]?.();
+  });
+  expect(screen.getByText("The host removed you from this lobby.")).toBeTruthy();
+  expect(disconnect).toHaveBeenCalledTimes(1);
+
+  const callsAfterRemoval = vi.mocked(getRoom).mock.calls.length;
+  await act(async () => {
+    vi.advanceTimersByTime(9000);
+    handlers["handandfoot:updated"]?.();
+  });
+  expect(getRoom).toHaveBeenCalledTimes(callsAfterRemoval);
+});
+
+it("preserves fresher spectator socket updates across in-flight commands, turn_ready acks, and rejected stale snapshots", async () => {
+  const handlers: Record<string, (payload?: unknown) => void> = {};
+  ioMock.mockReturnValueOnce({
+    on: vi.fn((event: string, fn: (payload?: unknown) => void) => {
+      handlers[event] = fn;
+    }),
+    emit: vi.fn(),
+    disconnect: vi.fn(),
+    connect: vi.fn(),
+    active: true,
+  });
+
+  const initial: Snapshot = {
+    ...fixture(),
+    playMode: "online",
+    revision: 5,
+    spectators: {
+      users: [{ name: "Alice", icon: "cat", you: false }],
+      guestCount: 0,
+    },
+  };
+  let resolveDraw!: (snap: Snapshot) => void;
+  vi.mocked(getRoom).mockReset();
+  vi.mocked(getRoom).mockResolvedValueOnce(initial);
+  vi.mocked(command).mockReset();
+  vi.mocked(command).mockImplementationOnce(
+    () =>
+      new Promise<Snapshot>((resolve) => {
+        resolveDraw = resolve;
+      }),
+  );
+
+  await act(async () => openRoom());
+  expect(
+    (await screen.findByRole("button", { name: "1 spectator watching" }))
+      .textContent,
+  ).toBe("1");
+
+  // Trigger a command ("draw"); while it is in flight, a newer socket spectators event arrives.
+  fireEvent.click(screen.getByRole("button", { name: /Draw 2 cards/i }));
+  act(() => {
+    handlers["handandfoot:spectators"]?.({
+      code: initial.code,
+      spectators: {
+        users: [
+          { name: "Alice", icon: "cat", you: false },
+          { name: "Bob", icon: "crown", you: false },
+        ],
+        guestCount: 0,
+      },
+    });
+  });
+  expect(
+    screen.getByRole("button", { name: "2 spectators watching" }).textContent,
+  ).toBe("2");
+
+  // In-flight command resolves with older pre-event spectators; must not revert live count.
+  await act(async () => {
+    resolveDraw({
+      ...initial,
+      revision: 6,
+      phase: "play",
+      spectators: initial.spectators,
+    });
+  });
+  expect(
+    screen.getByRole("button", { name: "2 spectators watching" }).textContent,
+  ).toBe("2");
+
+  // A stale refresh (revision 4 < 6) with empty spectators must be rejected without touching spectators.
+  vi.mocked(getRoom).mockResolvedValueOnce({
+    ...initial,
+    revision: 4,
+    spectators: { users: [], guestCount: 0 },
+  });
+  await act(async () => {
+    handlers["handandfoot:updated"]?.();
+  });
+  expect(
+    screen.getByRole("button", { name: "2 spectators watching" }).textContent,
+  ).toBe("2");
+
+  // A turn_ready acknowledgement with older spectators must also preserve fresher live spectators.
+  let resolveTurnReady!: (snap: Snapshot) => void;
+  vi.mocked(command).mockImplementationOnce(
+    () =>
+      new Promise<Snapshot>((resolve) => {
+        resolveTurnReady = resolve;
+      }),
+  );
+  vi.mocked(getRoom).mockResolvedValueOnce({
+    ...initial,
+    revision: 7,
+    phase: "draw",
+    turnPresentation: { id: "tp-1", ready: [], complete: false },
+    spectators: {
+      users: [
+        { name: "Alice", icon: "cat", you: false },
+        { name: "Bob", icon: "crown", you: false },
+      ],
+      guestCount: 0,
+    },
+  });
+  await act(async () => {
+    handlers["handandfoot:updated"]?.();
+  });
+  await waitFor(() =>
+    expect(command).toHaveBeenCalledWith(
+      expect.objectContaining({ revision: 7 }),
+      "turn_ready",
+      { presentationId: "tp-1" },
+    ),
+  );
+  act(() => {
+    handlers["handandfoot:spectators"]?.({
+      code: initial.code,
+      spectators: {
+        users: [
+          { name: "Alice", icon: "cat", you: false },
+          { name: "Bob", icon: "crown", you: false },
+        ],
+        guestCount: 1,
+      },
+    });
+  });
+  expect(
+    screen.getByRole("button", { name: "3 spectators watching" }).textContent,
+  ).toBe("3");
+  await act(async () => {
+    resolveTurnReady({
+      ...initial,
+      revision: 8,
+      turnPresentation: { id: "tp-1", ready: ["you"], complete: true },
+      spectators: initial.spectators,
+    });
+  });
+  expect(
+    screen.getByRole("button", { name: "3 spectators watching" }).textContent,
+  ).toBe("3");
+});
+
+it("uses compact desktop CSS variables for open and closed red-three stacks", async () => {
+  const red = (id: string) => ({
+    id,
+    rank: "3",
+    suit: "hearts" as const,
+    value: -300,
+    wild: false,
+    redThree: true,
+  });
+
+  // Open red-three pile with 2 reds (uncompressed).
+  const openTwo = fixture();
+  openTwo.phase = "play";
+  openTwo.players[0].redThrees = [red("r1"), red("r2")];
+  vi.mocked(getRoom).mockResolvedValue(openTwo);
+  const { unmount } = render(
+    <MemoryRouter initialEntries={["/room/REVIEW"]}>
+      <Routes>
+        <Route path="/room/:code" element={<Room />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+  const redGroup = await screen.findByRole("group", { name: "Red threes" });
+  const layers = redGroup.querySelector<HTMLElement>(".meld-card-layers");
+  expect(layers?.style.getPropertyValue("--stack-height")).toBe(
+    "calc(var(--meld-card-h, 106px) + 1 * var(--meld-layer-step, 25px))",
+  );
+  const layerEls = redGroup.querySelectorAll<HTMLElement>(".meld-card-layer");
+  expect(layerEls[1]?.style.top).toBe(
+    "calc(1 * var(--meld-layer-step, 25px))",
+  );
+  unmount();
+
+  // Closed red-three pile with 3 reds uses --hf-closed-card-w.
+  const closedThree = fixture();
+  closedThree.phase = "play";
+  closedThree.players[0].redThrees = [red("r1"), red("r2"), red("r3")];
+  vi.mocked(getRoom).mockResolvedValue(closedThree);
+  openRoom();
+  const closedGroup = await screen.findByRole("group", { name: "Red threes" });
+  const closedButton = closedGroup.querySelector<HTMLButtonElement>(
+    "button.red-three-stack",
+  );
+  expect(closedButton?.style.width).toBe(
+    "calc(var(--hf-closed-card-w, 62px) + 6px)",
+  );
+});

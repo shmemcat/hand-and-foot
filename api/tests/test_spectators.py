@@ -315,3 +315,299 @@ def test_spectator_switching_rooms_notifies_both_tables(accounts_app):
     watcher_sock.disconnect(namespace=NAMESPACE)
     sock_a.disconnect(namespace=NAMESPACE)
     sock_b.disconnect(namespace=NAMESPACE)
+
+
+def test_removed_player_leaves_subscriptions_and_receives_no_future_updates_or_spectators(accounts_app):
+    host, host_auth = client(accounts_app)
+    host.set_cookie("cards_session", "1")
+    host.get(ROOT + "/session")
+
+    bob, bob_auth = client(accounts_app)
+    bob.set_cookie("cards_session", "3")
+    bob.get(ROOT + "/session")
+
+    eve, eve_auth = client(accounts_app)
+    eve.set_cookie("cards_session", "2")
+    eve.get(ROOT + "/session")
+
+    lobby = create(host, host_auth)
+    code = lobby["code"]
+    joined = bob.post(f"{ROOT}/rooms/{code}/join", headers=bob_auth, json={"name": "Ben"})
+    assert joined.status_code == 200
+    bob_id = joined.json["viewerId"]
+
+    host_sock = _connect_socket(accounts_app, host, host_auth)
+    bob_sock = _connect_socket(accounts_app, bob, bob_auth)
+    assert host_sock.emit("handandfoot:subscribe", {"code": code}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    assert bob_sock.emit("handandfoot:subscribe", {"code": code}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    host_sock.get_received(NAMESPACE)
+    bob_sock.get_received(NAMESPACE)
+
+    # Host removes Bob from the lobby while Bob's socket stays open.
+    latest_lobby = host.get(f"{ROOT}/rooms/{code}").json
+    kicked = move(host, host_auth, latest_lobby, "remove_player", playerId=bob_id)
+    assert kicked.status_code == 200
+
+    # Bob gets the single removal wake-up so his UI immediately transitions to SEAT_REMOVED.
+    kick_events = bob_sock.get_received(NAMESPACE)
+    assert [e["name"] for e in kick_events] == ["handandfoot:updated"]
+
+    # Host starts the game and Eve spectates: Bob must receive neither game updates nor spectator leaks.
+    started = move(host, host_auth, kicked.json, "start")
+    assert started.status_code == 200
+    eve_sock = _connect_socket(accounts_app, eve, eve_auth)
+    assert eve_sock.emit("handandfoot:subscribe", {"code": code}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    assert bob_sock.get_received(NAMESPACE) == []
+
+    # Host makes a move: Bob still receives nothing.
+    assert move(host, host_auth, started.json, "choose", pile=0).status_code == 200
+    assert bob_sock.get_received(NAMESPACE) == []
+
+    eve_sock.disconnect(namespace=NAMESPACE)
+    host_sock.disconnect(namespace=NAMESPACE)
+    bob_sock.disconnect(namespace=NAMESPACE)
+
+
+def test_left_and_conceded_players_leave_subscriptions_and_allow_storage_cleanup(accounts_app):
+    import time
+
+    host, host_auth = client(accounts_app)
+    host.set_cookie("cards_session", "1")
+    host.get(ROOT + "/session")
+
+    bob, bob_auth = client(accounts_app)
+    bob.set_cookie("cards_session", "3")
+    bob.get(ROOT + "/session")
+
+    eve, eve_auth = client(accounts_app)
+    eve.set_cookie("cards_session", "2")
+    eve.get(ROOT + "/session")
+
+    # Case 1: leaving a lobby drops Bob from subscriptions and the Socket.IO room.
+    lobby = create(host, host_auth)
+    code_lobby = lobby["code"]
+    bob_view = bob.post(f"{ROOT}/rooms/{code_lobby}/join", headers=bob_auth, json={"name": "Ben"}).json
+    bob_sock = _connect_socket(accounts_app, bob, bob_auth)
+    assert bob_sock.emit("handandfoot:subscribe", {"code": code_lobby}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    bob_sock.get_received(NAMESPACE)
+
+    assert move(bob, bob_auth, bob_view, "leave").status_code == 200
+    assert bob_sock.get_received(NAMESPACE) == []
+
+    started_lobby = move(host, host_auth, host.get(f"{ROOT}/rooms/{code_lobby}").json, "start").json
+    eve_sock = _connect_socket(accounts_app, eve, eve_auth)
+    assert eve_sock.emit("handandfoot:subscribe", {"code": code_lobby}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    assert bob_sock.get_received(NAMESPACE) == []
+    assert move(host, host_auth, started_lobby, "choose", pile=0).status_code == 200
+    assert bob_sock.get_received(NAMESPACE) == []
+    eve_sock.disconnect(namespace=NAMESPACE)
+
+    # Case 2: conceding a 3-player game drops Bob from subscriptions and the Socket.IO room.
+    carol, carol_auth = client(accounts_app)
+    room3 = create(host, host_auth, capacity=3, scoringMode="individual")
+    code3 = room3["code"]
+    assert bob.post(f"{ROOT}/rooms/{code3}/join", headers=bob_auth, json={"name": "Ben"}).status_code == 200
+    assert carol.post(f"{ROOT}/rooms/{code3}/join", headers=carol_auth, json={"name": "Carol"}).status_code == 200
+    started3 = move(host, host_auth, host.get(f"{ROOT}/rooms/{code3}").json, "start").json
+    assert bob_sock.emit("handandfoot:subscribe", {"code": code3}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    bob_sock.get_received(NAMESPACE)
+
+    bob_game = bob.get(f"{ROOT}/rooms/{code3}").json
+    assert move(bob, bob_auth, bob_game, "concede").status_code == 200
+    assert bob_sock.get_received(NAMESPACE) == []
+
+    eve_sock2 = _connect_socket(accounts_app, eve, eve_auth)
+    assert eve_sock2.emit("handandfoot:subscribe", {"code": code3}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    assert move(host, host_auth, host.get(f"{ROOT}/rooms/{code3}").json, "choose", pile=0).status_code == 200
+    assert bob_sock.get_received(NAMESPACE) == []
+    eve_sock2.disconnect(namespace=NAMESPACE)
+
+    # Case 3: conceding closes a 2-player game and Bob's open socket must not block storage cleanup.
+    room2 = create(host, host_auth, capacity=2, scoringMode="individual")
+    code2 = room2["code"]
+    assert bob.post(f"{ROOT}/rooms/{code2}/join", headers=bob_auth, json={"name": "Ben"}).status_code == 200
+    move(host, host_auth, host.get(f"{ROOT}/rooms/{code2}").json, "start")
+    assert bob_sock.emit("handandfoot:subscribe", {"code": code2}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    assert move(bob, bob_auth, bob.get(f"{ROOT}/rooms/{code2}").json, "concede").status_code == 200
+
+    with accounts_app.app_context():
+        result = accounts_app.extensions["cleanup_storage"](now=time.time() + 10_000_000)
+        assert result["rooms_compacted"] >= 1
+        assert db.session.get(Room, code2).payload.get("_storage_pruned") is True
+
+    bob_sock.disconnect(namespace=NAMESPACE)
+
+
+def test_announce_spectators_emits_outside_lock_and_survives_closed_socket_error(accounts_app, monkeypatch):
+    host, host_auth = client(accounts_app)
+    host.set_cookie("cards_session", "1")
+    host.get(ROOT + "/session")
+
+    carol, carol_auth = client(accounts_app)
+
+    spec_ben, ben_auth = client(accounts_app)
+    spec_ben.set_cookie("cards_session", "3")
+    spec_ben.get(ROOT + "/session")
+
+    spec_zoe, zoe_auth = client(accounts_app)
+    spec_zoe.set_cookie("cards_session", "2")
+    spec_zoe.get(ROOT + "/session")
+
+    lobby = create(host, host_auth)
+    code = lobby["code"]
+    assert carol.post(f"{ROOT}/rooms/{code}/join", headers=carol_auth, json={"name": "Carol"}).status_code == 200
+    move(host, host_auth, host.get(f"{ROOT}/rooms/{code}").json, "start")
+
+    host_sock = _connect_socket(accounts_app, host, host_auth)
+    carol_sock = _connect_socket(accounts_app, carol, carol_auth)
+    ben_sock = _connect_socket(accounts_app, spec_ben, ben_auth)
+    zoe_sock = _connect_socket(accounts_app, spec_zoe, zoe_auth)
+
+    assert host_sock.emit("handandfoot:subscribe", {"code": code}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    assert carol_sock.emit("handandfoot:subscribe", {"code": code}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    assert ben_sock.emit("handandfoot:subscribe", {"code": code}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    host_sock.get_received(NAMESPACE)
+    carol_sock.get_received(NAMESPACE)
+
+    # Identify host_sock's namespace sid so we can simulate SocketIsClosedError on it alone.
+    socketio = accounts_app.extensions["socketio"]
+    host_sid = socketio.server.manager.sid_from_eio_sid(host_sock.eio_sid, NAMESPACE)
+    ben_sid = socketio.server.manager.sid_from_eio_sid(ben_sock.eio_sid, NAMESPACE)
+    assert host_sid is not None and ben_sid is not None
+
+    orig_emit = socketio.emit
+    lock_states = []
+
+    def flaky_emit(event, *args, **kwargs):
+        if event == "handandfoot:spectators":
+            lock_states.append(accounts_app.extensions["room_lock"]._is_owned())
+            if kwargs.get("to") == host_sid:
+                raise RuntimeError("Socket is closed")
+        return orig_emit(event, *args, **kwargs)
+
+    monkeypatch.setattr(socketio, "emit", flaky_emit)
+
+    # Subscribe: Zoe joins; host_sid fails, carol_sock still receives Zoe, and subscribe succeeds.
+    assert zoe_sock.emit("handandfoot:subscribe", {"code": code}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    assert [u["name"] for u in _spectator_events(carol_sock)[-1]["spectators"]["users"]] == ["Ben", "zoe"]
+
+    # Disconnect/unsubscribe: Zoe leaves; host_sid fails, carol_sock still receives removal.
+    zoe_sock.disconnect(namespace=NAMESPACE)
+    assert [u["name"] for u in _spectator_events(carol_sock)[-1]["spectators"]["users"]] == ["Ben"]
+
+    # Account deletion: Ben is deleted; host_sid fails during spectator broadcast, yet delete-user
+    # still returns 200, carol_sock receives Ben's removal, and Ben's socket is disconnected.
+    disconnected_sids = []
+    orig_disconnect = socketio.server.disconnect
+
+    def track_disconnect(sid, namespace=None):
+        assert not accounts_app.extensions["room_lock"]._is_owned()
+        disconnected_sids.append(sid)
+        return orig_disconnect(sid, namespace=namespace)
+
+    monkeypatch.setattr(socketio.server, "disconnect", track_disconnect)
+    delete_res = host.post(
+        "/_internal/games/v1/handandfoot/delete-user",
+        headers={"X-Cards-Service": "accounts", "Authorization": "Bearer " + "callback-key-" * 4},
+        json={"user_id": 3, "request_id": uuid.uuid4().hex},
+    )
+    assert delete_res.status_code == 200
+    assert ben_sid in disconnected_sids
+    assert _spectator_events(carol_sock)[-1] == {
+        "code": code,
+        "spectators": {"users": [], "guestCount": 0},
+    }
+    assert lock_states and all(owned is False for owned in lock_states)
+
+    carol_sock.disconnect(namespace=NAMESPACE)
+    host_sock.disconnect(namespace=NAMESPACE)
+
+
+def test_signed_out_socket_without_guest_cookie_is_rejected_until_session_refetched(accounts_app):
+    host, host_auth = client(accounts_app)
+    host.set_cookie("cards_session", "1")
+    host.get(ROOT + "/session")
+    code = move(host, host_auth, create(host, host_auth), "start").json["code"]
+
+    # Sign in as Ben and fetch /session while signed in (sets csrf, no guest key in session).
+    browser = accounts_app.test_client()
+    browser.set_cookie("cards_session", "3")
+    signed_in_session = browser.get(ROOT + "/session")
+    assert signed_in_session.status_code == 200
+    stale_csrf = signed_in_session.json["csrf"]
+
+    # Sign out (clear cards_session) without refetching /session.
+    browser.delete_cookie("cards_session")
+
+    socketio = accounts_app.extensions["socketio"]
+    rejected = socketio.test_client(
+        accounts_app,
+        namespace=NAMESPACE,
+        flask_test_client=browser,
+        auth={"csrf": stale_csrf},
+        headers={"Origin": "http://127.0.0.1:3004"},
+    )
+    assert not rejected.is_connected(NAMESPACE)
+    assert len(accounts_app.extensions["active_sockets"]) == 0
+
+    # Refetching /session while signed out mints a persistent guest cookie; connect + subscribe now work.
+    guest_session = browser.get(ROOT + "/session")
+    assert guest_session.status_code == 200
+    guest_sock = socketio.test_client(
+        accounts_app,
+        namespace=NAMESPACE,
+        flask_test_client=browser,
+        auth={"csrf": guest_session.json["csrf"]},
+        headers={"Origin": "http://127.0.0.1:3004"},
+    )
+    assert guest_sock.is_connected(NAMESPACE)
+    assert guest_sock.emit("handandfoot:subscribe", {"code": code}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    guest_sock.disconnect(namespace=NAMESPACE)
+
+
+def test_resolve_identity_guest_transfer_emits_and_disconnects_outside_lock(accounts_app, monkeypatch):
+    host, host_auth = client(accounts_app)
+    host.set_cookie("cards_session", "1")
+    host.get(ROOT + "/session")
+
+    # Started room that the guest watches, plus a waiting lobby owned by the guest.
+    watched_code = move(host, host_auth, create(host, host_auth), "start").json["code"]
+    host_sock = _connect_socket(accounts_app, host, host_auth)
+    assert host_sock.emit("handandfoot:subscribe", {"code": watched_code}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    host_sock.get_received(NAMESPACE)
+
+    guest, guest_auth = client(accounts_app)
+    guest_lobby = create(guest, guest_auth)
+    guest_sock = _connect_socket(accounts_app, guest, guest_auth)
+    assert guest_sock.emit("handandfoot:subscribe", {"code": watched_code}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    assert _spectator_events(host_sock)[-1]["spectators"]["guestCount"] == 1
+    host_sock.get_received(NAMESPACE)
+
+    socketio = accounts_app.extensions["socketio"]
+    orig_emit = socketio.emit
+    orig_disconnect = socketio.server.disconnect
+    lock_states = []
+
+    def check_emit(event, *args, **kwargs):
+        if event == "handandfoot:spectators":
+            lock_states.append(("emit", accounts_app.extensions["room_lock"]._is_owned()))
+        return orig_emit(event, *args, **kwargs)
+
+    def flaky_disconnect(sid, namespace=None):
+        lock_states.append(("disconnect", accounts_app.extensions["room_lock"]._is_owned()))
+        raise RuntimeError("Socket already closed")
+
+    monkeypatch.setattr(socketio, "emit", check_emit)
+    monkeypatch.setattr(socketio.server, "disconnect", flaky_disconnect)
+
+    # Guest signs in as Ben -> transfers waiting lobby, clears guest spectator, disconnects outside lock.
+    guest.set_cookie("cards_session", "3")
+    res = guest.get(f"{ROOT}/rooms/{guest_lobby['code']}")
+    assert res.status_code == 200
+    assert _spectator_events(host_sock)[-1]["spectators"]["guestCount"] == 0
+    assert ("emit", False) in lock_states
+    assert ("disconnect", False) in lock_states
+
+    monkeypatch.setattr(socketio.server, "disconnect", orig_disconnect)
+    host_sock.disconnect(namespace=NAMESPACE)
+    guest_sock.disconnect(namespace=NAMESPACE)

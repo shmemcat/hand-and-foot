@@ -194,21 +194,40 @@ export function Room() {
   const live = useRef(true);
   const roomSocket = useRef<Socket | undefined>(undefined);
   const subscribeSocket = useRef<(() => void) | undefined>(undefined);
+  const stopLiveConnection = useRef<(() => void) | undefined>(undefined);
+  const latestSnapshotRef = useRef<{ code: string; revision: number } | null>(
+    null,
+  );
   const currentCode = useRef(code);
   currentCode.current = code;
   const accept = useCallback((incoming: Snapshot, applySpectators = true) => {
-    if (live.current && incoming.code === currentCode.current) {
-      setSnapshot((old) =>
-        old && old.code === incoming.code && old.revision > incoming.revision
-          ? old
-          : incoming,
-      );
-      if (applySpectators && incoming.spectators) {
-        setSpectators(incoming.spectators);
-      }
+    if (!live.current || incoming.code !== currentCode.current) return;
+    const prev = latestSnapshotRef.current;
+    if (
+      prev &&
+      prev.code === incoming.code &&
+      prev.revision > incoming.revision
+    ) {
+      return;
+    }
+    latestSnapshotRef.current = {
+      code: incoming.code,
+      revision: incoming.revision,
+    };
+    setSnapshot((old) =>
+      old && old.code === incoming.code && old.revision > incoming.revision
+        ? old
+        : incoming,
+    );
+    if (applySpectators && incoming.spectators) {
+      setSpectators(incoming.spectators);
     }
   }, []);
-  const opening = useGameOpening(roomSnapshot, accept);
+  const acceptCommandAck = useCallback(
+    (incoming: Snapshot) => accept(incoming, false),
+    [accept],
+  );
+  const opening = useGameOpening(roomSnapshot, acceptCommandAck);
   const incomingSnapshot = opening.snapshot;
   const incomingSideCount = incomingSnapshot?.sides.length ?? 0;
   const viewed =
@@ -302,7 +321,7 @@ export function Room() {
   }, [footerPlayer?.id]);
   const turnReady = useTurnReady(
     roomSnapshot,
-    accept,
+    acceptCommandAck,
     boardRef,
     footMotion.active ||
       tableMotion.blocking ||
@@ -598,6 +617,7 @@ export function Room() {
     } catch (error) {
       if (live.current && currentCode.current === code) {
         if (error instanceof GameApiError && error.status === 403) {
+          latestSnapshotRef.current = null;
           setSnapshot(null);
           setSelected([]);
           setDrafts([]);
@@ -618,6 +638,7 @@ export function Room() {
     settlingScore.current = "";
     autoScoreErrorKey.current = "";
     setStaleScoreKey("");
+    latestSnapshotRef.current = null;
     setSnapshot(null);
     spectatorSocketSeq.current = 0;
     setSpectators({ users: [], guestCount: 0 });
@@ -685,9 +706,30 @@ export function Room() {
         },
       );
     };
+    const teardown = () => {
+      if (disposed) return;
+      disposed = true;
+      socketConnected = false;
+      socketLive = false;
+      subscribeAttempt += 1;
+      window.clearInterval(poll);
+      if (reconnectTimer !== undefined) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = undefined;
+      }
+      if (subscribeTimer !== undefined) {
+        window.clearTimeout(subscribeTimer);
+        subscribeTimer = undefined;
+      }
+      socket.disconnect();
+      if (roomSocket.current === socket) roomSocket.current = undefined;
+      subscribeSocket.current = undefined;
+    };
     roomSocket.current = socket;
     subscribeSocket.current = () => subscribe(false);
+    stopLiveConnection.current = teardown;
     socket.on("connect", () => {
+      if (disposed) return;
       if (reconnectTimer !== undefined) {
         window.clearTimeout(reconnectTimer);
         reconnectTimer = undefined;
@@ -697,6 +739,7 @@ export function Room() {
       void refresh();
     });
     socket.on("disconnect", () => {
+      if (disposed) return;
       socketConnected = false;
       socketLive = false;
       subscribeAttempt += 1;
@@ -707,6 +750,7 @@ export function Room() {
       setConnection("polling");
     });
     socket.on("connect_error", () => {
+      if (disposed) return;
       socketConnected = false;
       socketLive = false;
       subscribeAttempt += 1;
@@ -725,7 +769,7 @@ export function Room() {
       }
     });
     socket.on("handandfoot:updated", () => {
-      void refresh();
+      if (!disposed) void refresh();
     });
     socket.on(
       "handandfoot:spectators",
@@ -742,19 +786,18 @@ export function Room() {
       },
     );
     return () => {
-      disposed = true;
-      socketConnected = false;
-      socketLive = false;
-      subscribeAttempt += 1;
       live.current = false;
-      window.clearInterval(poll);
-      if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer);
-      if (subscribeTimer !== undefined) window.clearTimeout(subscribeTimer);
-      socket.disconnect();
-      roomSocket.current = undefined;
-      subscribeSocket.current = undefined;
+      teardown();
+      if (stopLiveConnection.current === teardown) {
+        stopLiveConnection.current = undefined;
+      }
     };
   }, [code, refresh, authLoading]);
+  useEffect(() => {
+    if (removed) {
+      stopLiveConnection.current?.();
+    }
+  }, [removed]);
   useEffect(() => {
     if (roomSnapshot?.viewerId) {
       // An invite visitor connects before joining; subscribe again once seated.
@@ -911,6 +954,7 @@ export function Room() {
       }
       if (type === "choose" && (payload.pile === 0 || payload.pile === 1))
         opening.choose(payload.pile);
+      const spectatorSeqBefore = spectatorSocketSeq.current;
       const next = await command(roomSnapshot, type, payload);
       if (departing) {
         removeStorage("handandfoot.room.v1");
@@ -922,7 +966,7 @@ export function Room() {
         );
         return;
       }
-      accept(next);
+      accept(next, spectatorSocketSeq.current === spectatorSeqBefore);
       if (clear) {
         setSelected([]);
         if (!replacingRedThrees) setDrafts([]);
@@ -2707,9 +2751,16 @@ function BoardPiles({
   const closedRedThrees =
     redThrees.length >= 3 && !redThreeBonusLost && !redThreeClosing;
   const redOffset = Math.min(3, 12 / Math.max(1, redThrees.length - 1));
-  const redLayerStep = mobile
-    ? 25
-    : Math.min(25, 100 / Math.max(1, redThrees.length - 1));
+  const redLayerScale =
+    !mobile && redThrees.length > 5
+      ? Math.min(1, 4 / (redThrees.length - 1))
+      : 1;
+  const redCardHeightExpr = mobile ? "106px" : "var(--meld-card-h, 106px)";
+  const redStepExpr = mobile
+    ? "25px"
+    : redLayerScale < 1
+      ? `calc(var(--meld-layer-step, 25px) * ${redLayerScale})`
+      : "var(--meld-layer-step, 25px)";
   function piles(items: Meld[], label: string, includeRedThrees = false) {
     const count = items.length + Number(includeRedThrees);
     const isClosed = label === "Completed books";
@@ -2827,7 +2878,7 @@ function BoardPiles({
                       }
                       onClick={onTargetRedThrees}
                       style={{
-                        width: 62 + redOffset * (redThrees.length - 1),
+                        width: `calc(var(--hf-closed-card-w, 62px) + ${redOffset * Math.max(0, redThrees.length - 1)}px)`,
                       }}
                     >
                       {redThrees.map((card, index) => (
@@ -2856,7 +2907,7 @@ function BoardPiles({
                         className="meld-card-layers"
                         style={
                           {
-                            "--stack-height": `${106 + Math.max(0, redThrees.length - 1) * redLayerStep}px`,
+                            "--stack-height": `calc(${redCardHeightExpr} + ${Math.max(0, redThrees.length - 1)} * ${redStepExpr})`,
                           } as React.CSSProperties
                         }
                       >
@@ -2871,7 +2922,7 @@ function BoardPiles({
                         {redThrees.map((card, index) => (
                           <div
                             className="meld-card-layer"
-                            style={{ top: index * redLayerStep }}
+                            style={{ top: `calc(${index} * ${redStepExpr})` }}
                             key={card.id}
                             data-card-id={card.id}
                             data-meld-hidden={flyingIds.has(card.id)}

@@ -1120,6 +1120,9 @@
     min-height: 38px;
     padding: 5px var(--table-deck-clearance);
   }
+  .game-page:has(.spectator-menu) > .turn-message {
+    padding-right: calc(var(--table-deck-clearance) + 72px);
+  }
   .board-carousel .tableau-heading {
     margin: 0;
   }
@@ -1939,19 +1942,25 @@
     font-size: clamp(12px, calc(6px + 1dvh), 16px);
   }
 
-  .red-three-stack {
+  .red-three-stack:not(.indexed-stack) {
     height: var(--hf-closed-card-h);
   }
 
   .meld-card-stack.indexed-stack,
   .indexed-stack > .meld-card-layers,
-  .indexed-stack .card {
+  .indexed-stack .card,
+  .red-three-empty-target {
     width: var(--meld-card-w);
   }
 
   .indexed-stack .card {
     height: var(--meld-card-h);
     font-size: clamp(12px, calc(4px + 1.3dvh), 18px);
+  }
+
+  .red-three-empty-target {
+    height: var(--meld-card-h);
+    font-size: clamp(16px, calc(6px + 1.6dvh), 22px);
   }
 
   .game-page .six-card-meld .indexed-stack {
