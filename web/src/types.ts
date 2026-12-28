@@ -109,8 +109,18 @@ export type TableEvent = {
   faceDown: boolean;
 };
 export type BotDifficulty = "easy" | "medium" | "hard";
+export type SpectatorUser = {
+  name: string;
+  icon: string;
+  you: boolean;
+};
+export type SpectatorSummary = {
+  users: SpectatorUser[];
+  guestCount: number;
+};
 export type Snapshot = {
   spectating?: boolean;
+  spectators?: SpectatorSummary;
   botDifficulty?: BotDifficulty;
   lobbySeats?: (Player | null)[];
   lobbyFillBots?: boolean;

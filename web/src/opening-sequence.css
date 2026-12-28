@@ -28,6 +28,11 @@
 .game-page.round-opened > .hand-dock {
   min-height: var(--table-hand-height, 214px);
 }
+@media (min-width: 769px) and (max-height: 990px) {
+  .game-page.round-opened > .board-carousel {
+    min-height: 0;
+  }
+}
 /* Reserve the gameplay board, navigation and hand before they appear. */
 .opening-board > .game-page {
   display: grid;

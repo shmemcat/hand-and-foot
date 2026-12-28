@@ -4351,3 +4351,76 @@ it("surfaces concede errors inside the concede dialog even when viewing another 
   );
   expect(screen.queryByRole("alert")).toBeNull();
 });
+
+it("shows live desktop spectators on multiplayer tables, updates via socket events, and hides in practice", async () => {
+  const handlers: Record<string, (payload?: unknown) => void> = {};
+  ioMock.mockImplementationOnce(() => ({
+    on: vi.fn((event: string, fn: (payload?: unknown) => void) => {
+      handlers[event] = fn;
+    }),
+    emit: vi.fn(),
+    disconnect: vi.fn(),
+    connect: vi.fn(),
+    active: true,
+  }));
+
+  const online = fixture();
+  online.playMode = "online";
+  online.spectators = {
+    users: [{ name: "Emily", icon: "cat", you: false }],
+    guestCount: 0,
+  };
+  vi.mocked(getRoom).mockResolvedValue(online);
+  await act(async () => openRoom());
+
+  const trigger = await screen.findByRole("button", {
+    name: "1 spectator watching",
+  });
+  expect(trigger.textContent).toBe("1");
+
+  // Live socket update adds another signed-in spectator and a guest.
+  act(() => {
+    handlers["handandfoot:spectators"]?.({
+      code: online.code,
+      spectators: {
+        users: [
+          { name: "Emily", icon: "cat", you: false },
+          { name: "Noah", icon: "crown", you: true },
+        ],
+        guestCount: 1,
+      },
+    });
+  });
+
+  const updated = screen.getByRole("button", { name: "3 spectators watching" });
+  expect(updated.textContent).toBe("3");
+  fireEvent.click(updated);
+  const dialog = await screen.findByRole("dialog", { name: "Watching (3)" });
+  expect(within(dialog).getByText("Emily")).toBeTruthy();
+  expect(within(dialog).getByText("Noah")).toBeTruthy();
+  expect(within(dialog).getByText("you")).toBeTruthy();
+  expect(within(dialog).getByText("1 guest")).toBeTruthy();
+  expect(dialog.textContent).not.toMatch(/signed out/i);
+
+  // Socket update back to 0 spectators hides the control cleanly.
+  act(() => {
+    handlers["handandfoot:spectators"]?.({
+      code: online.code,
+      spectators: { users: [], guestCount: 0 },
+    });
+  });
+  expect(screen.queryByRole("button", { name: /spectator/i })).toBeNull();
+});
+
+it("never renders the spectator box on practice tables", async () => {
+  const practice = fixture();
+  practice.playMode = "practice";
+  practice.spectators = {
+    users: [{ name: "Emily", icon: "cat", you: false }],
+    guestCount: 0,
+  };
+  vi.mocked(getRoom).mockResolvedValue(practice);
+  await act(async () => openRoom());
+  await screen.findByRole("region", { name: "Your private hand" });
+  expect(screen.queryByRole("button", { name: /spectator/i })).toBeNull();
+});

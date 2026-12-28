@@ -97,6 +97,9 @@
     gap: 6px;
     padding-right: 8px;
   }
+  .spectator-menu {
+    display: none;
+  }
   .mobile-game .game-menu > summary {
     width: 36px;
     height: 36px;

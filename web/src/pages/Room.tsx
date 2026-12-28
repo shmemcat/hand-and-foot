@@ -91,7 +91,14 @@ import { useSound } from "../context/SoundContext";
 import { useAuth } from "../context/AuthContext";
 import { usePreferences } from "../context/PreferencesContext";
 import { playerCardBack } from "../lib/cardBacks";
-import type { Card as Face, Draft, Meld, Player, Snapshot } from "../types";
+import type {
+  Card as Face,
+  Draft,
+  Meld,
+  Player,
+  Snapshot,
+  SpectatorSummary,
+} from "../types";
 const rankOrder = [
   "Joker",
   "A",
@@ -146,6 +153,11 @@ export function Room() {
   const { user, loading: authLoading } = useAuth();
   const { preferences } = usePreferences();
   const [roomSnapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [spectators, setSpectators] = useState<SpectatorSummary>({
+    users: [],
+    guestCount: 0,
+  });
+  const spectatorSocketSeq = useRef(0);
   useAchievementRefresh(roomSnapshot, Boolean(user));
   const [error, setError] = useState("");
   const [connection, setConnection] = useState<
@@ -184,13 +196,17 @@ export function Room() {
   const subscribeSocket = useRef<(() => void) | undefined>(undefined);
   const currentCode = useRef(code);
   currentCode.current = code;
-  const accept = useCallback((incoming: Snapshot) => {
-    if (live.current && incoming.code === currentCode.current)
+  const accept = useCallback((incoming: Snapshot, applySpectators = true) => {
+    if (live.current && incoming.code === currentCode.current) {
       setSnapshot((old) =>
         old && old.code === incoming.code && old.revision > incoming.revision
           ? old
           : incoming,
       );
+      if (applySpectators && incoming.spectators) {
+        setSpectators(incoming.spectators);
+      }
+    }
   }, []);
   const opening = useGameOpening(roomSnapshot, accept);
   const incomingSnapshot = opening.snapshot;
@@ -548,6 +564,7 @@ export function Room() {
     if (refreshing.current?.code === code) return;
     const pending = { code };
     refreshing.current = pending;
+    const spectatorSeqBefore = spectatorSocketSeq.current;
     try {
       let incoming: Snapshot;
       try {
@@ -577,7 +594,7 @@ export function Room() {
         }
       }
       if (!live.current || currentCode.current !== code) return;
-      accept(incoming);
+      accept(incoming, spectatorSocketSeq.current === spectatorSeqBefore);
     } catch (error) {
       if (live.current && currentCode.current === code) {
         if (error instanceof GameApiError && error.status === 403) {
@@ -602,6 +619,8 @@ export function Room() {
     autoScoreErrorKey.current = "";
     setStaleScoreKey("");
     setSnapshot(null);
+    spectatorSocketSeq.current = 0;
+    setSpectators({ users: [], guestCount: 0 });
     setError("");
     setRemoved(false);
     setDrafts([]);
@@ -708,6 +727,20 @@ export function Room() {
     socket.on("handandfoot:updated", () => {
       void refresh();
     });
+    socket.on(
+      "handandfoot:spectators",
+      (payload?: { code?: string; spectators?: SpectatorSummary }) => {
+        if (
+          !disposed &&
+          live.current &&
+          payload?.code === currentCode.current &&
+          payload.spectators
+        ) {
+          spectatorSocketSeq.current += 1;
+          setSpectators(payload.spectators);
+        }
+      },
+    );
     return () => {
       disposed = true;
       socketConnected = false;
@@ -1613,6 +1646,13 @@ export function Room() {
           {
             <GameMenu
               snapshot={snapshot}
+              spectators={spectators}
+              showSpectators={Boolean(
+                roomSnapshot &&
+                  roomSnapshot.playMode === "online" &&
+                  roomSnapshot.phase !== "lobby" &&
+                  !mobile,
+              )}
               onView={viewBoard}
               onScores={() => setScoresOpen(true)}
               onLeave={() =>

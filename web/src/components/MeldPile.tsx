@@ -57,12 +57,20 @@ export function MeldPile({
     : meld.cards;
   // A completed book waits here for its incoming cards before closing. Keep
   // that temporary upright stack within the six-card pile's existing footprint.
-  const layerStep =
+  const baseCardHeight = compact ? 86 : 106;
+  const baseStep = compact ? 17 : 25;
+  const layerScale =
     !compact && !meld.complete && cards.length > 6
-      ? Math.min(25, 100 / (cards.length - 1))
-      : compact
-        ? 17
-        : 25;
+      ? Math.min(1, 4 / (cards.length - 1))
+      : 1;
+  const cardHeightExpr = compact
+    ? `${baseCardHeight}px`
+    : `var(--meld-card-h, ${baseCardHeight}px)`;
+  const stepExpr = compact
+    ? `${baseStep}px`
+    : layerScale < 1
+      ? `calc(var(--meld-layer-step, ${baseStep}px) * ${layerScale})`
+      : `var(--meld-layer-step, ${baseStep}px)`;
   const cover = bookCover(meld);
   return (
     <div
@@ -98,14 +106,14 @@ export function MeldPile({
             className="meld-card-layers"
             style={
               {
-                "--stack-height": `${(compact ? 86 : 106) + (cards.length - 1) * layerStep}px`,
+                "--stack-height": `calc(${cardHeightExpr} + ${cards.length - 1} * ${stepExpr})`,
               } as CSSProperties
             }
           >
             {cards.map((card, index) => (
               <div
                 className="meld-card-layer"
-                style={{ top: index * layerStep }}
+                style={{ top: `calc(${index} * ${stepExpr})` }}
                 key={card.id}
                 data-card-id={card.id}
                 data-meld-hidden={flyingIds?.has(card.id)}

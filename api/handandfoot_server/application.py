@@ -128,6 +128,7 @@ def create_app(config=None):
     http_limits = defaultdict(deque)
     subscriptions = {}
     spectator_rooms = {}
+    spectator_profiles = {}
     empty_lobbies = {}
     lobby_departures = {}
     next_storage_cleanup = [time.monotonic() + CLEANUP_INTERVAL_SECONDS]
@@ -356,6 +357,10 @@ def create_app(config=None):
                             active_sockets.discard(sid)
                             socket_actors.pop(sid, None)
                             socket_limits.pop(sid, None)
+                            watched = spectator_rooms.pop(sid, None)
+                            spectator_profiles.pop(sid, None)
+                            if watched:
+                                announce_spectators(watched)
                             socketio.server.disconnect(sid, namespace=NAMESPACE)
             if previous != current:
                 session["account_owner"] = current
@@ -457,11 +462,43 @@ def create_app(config=None):
                 and key not in data.get("removed", {})
                 and not any(p.get("key") == key for p in players(data)))
 
+    def spectators_view(code, viewer_key, data):
+        if (not data or data.get("playMode") != "online"
+                or not data.get("game") or data.get("_storage_pruned")):
+            return {"users": [], "guestCount": 0}
+        seated = {p.get("key") for p in players(data) if p.get("key")}
+        seen_users = {}
+        guest_principals = set()
+        for sid, watched_code in list(spectator_rooms.items()):
+            if watched_code != code:
+                continue
+            prof = spectator_profiles.get(sid)
+            if not prof:
+                continue
+            principal = prof.get("principal")
+            if not principal or principal in seated:
+                continue
+            if prof.get("name") is not None:
+                if principal not in seen_users:
+                    seen_users[principal] = {
+                        "name": prof["name"],
+                        "icon": prof.get("icon") or "user",
+                        "you": principal == viewer_key,
+                    }
+            else:
+                guest_principals.add(principal)
+        users = sorted(
+            seen_users.values(),
+            key=lambda u: (not u["you"], u["name"].casefold(), u["name"]),
+        )
+        return {"users": users, "guestCount": len(guest_principals)}
+
     def projection(data, key):
         player = None if can_spectate(data, key) else member(data, key)
-        base = {key: data[key] for key in ("code", "capacity", "scoringMode", "playMode", "revision", "hostId", "status", "targetScore")}
+        base = {field: data[field] for field in ("code", "capacity", "scoringMode", "playMode", "revision", "hostId", "status", "targetScore")}
         base["viewerId"] = player["id"] if player else ""
         base["spectating"] = player is None
+        base["spectators"] = spectators_view(data["code"], key, data)
         base["botDifficulty"] = data.get("botDifficulty", bots.DEFAULT_DIFFICULTY)
         base["developmentFixture"] = bool(data.get("developmentFixture"))
         if data.get("closedReason"):
@@ -523,17 +560,42 @@ def create_app(config=None):
     def announce(code, revision):
         socketio.emit("handandfoot:updated", {"code": code, "revision": revision}, to=code, namespace=NAMESPACE)
 
+    def announce_spectators(code, data=None):
+        if data is None:
+            row = db.session.get(Room, code)
+            if not row:
+                return
+            data = row.payload
+        recipient_sids = {
+            sid for sid, sub in list(subscriptions.items()) if sub[0] == code
+        } | {
+            sid for sid, watched in list(spectator_rooms.items()) if watched == code
+        }
+        for sid in recipient_sids:
+            socketio.emit(
+                "handandfoot:spectators",
+                {"code": code, "spectators": spectators_view(code, socket_actors.get(sid), data)},
+                to=sid,
+                namespace=NAMESPACE,
+            )
+
     def disconnect_principal(principal):
         with lock:
             sids = [sid for sid, actor_key in list(socket_actors.items()) if actor_key == principal]
+            affected_watched = set()
             for sid in sids:
                 active_sockets.discard(sid)
                 socket_actors.pop(sid, None)
                 socket_limits.pop(sid, None)
-                spectator_rooms.pop(sid, None)
+                watched = spectator_rooms.pop(sid, None)
+                spectator_profiles.pop(sid, None)
+                if watched:
+                    affected_watched.add(watched)
                 previous = subscriptions.pop(sid, None)
                 if previous:
                     lobby_departures.pop(previous, None)
+            for watched in affected_watched:
+                announce_spectators(watched)
         for sid in sids:
             try:
                 socketio.server.disconnect(sid, namespace=NAMESPACE)
@@ -989,8 +1051,9 @@ def create_app(config=None):
             save(row, data)
             announce(code, data["revision"])
 
-    def unsubscribe(sid):
+    def unsubscribe(sid, *, announce_watched=True):
         watched = spectator_rooms.pop(sid, None)
+        spectator_profiles.pop(sid, None)
         if watched:
             leave_room(watched, sid=sid)
         previous = subscriptions.pop(sid, None)
@@ -999,6 +1062,9 @@ def create_app(config=None):
             if previous not in subscriptions.values():
                 presence(*previous, away=True)
                 schedule_lobby_disconnect(*previous)
+        if watched and announce_watched:
+            announce_spectators(watched)
+        return watched
 
     def schedule_lobby_disconnect(code, pid):
         row = db.session.get(Room, code)
@@ -1049,15 +1115,32 @@ def create_app(config=None):
                 raise PermissionError("Reconnect after your account changes.")
             if not isinstance(values, dict) or not isinstance(values.get("code"), str):
                 return {"error": "Choose a table."}
+            user = getattr(g, "handandfoot_user", None)
             with lock:
                 row = room_for(values["code"])
                 if can_spectate(row.payload, actor()):
-                    unsubscribe(request.sid)
+                    previous_watched = unsubscribe(request.sid, announce_watched=False)
                     spectator_rooms[request.sid] = row.code
+                    if user is not None:
+                        spectator_profiles[request.sid] = {
+                            "principal": key,
+                            "name": user.username,
+                            "icon": user.profile_icon or "user",
+                        }
+                    else:
+                        spectator_profiles[request.sid] = {
+                            "principal": key,
+                            "name": None,
+                            "icon": None,
+                        }
                     join_room(row.code)
+                    if previous_watched and previous_watched != row.code:
+                        announce_spectators(previous_watched)
+                    announce_spectators(row.code, row.payload)
                     return {"ok": True}
                 player = member(row.payload, actor())
                 watched = spectator_rooms.pop(request.sid, None)
+                spectator_profiles.pop(request.sid, None)
                 if watched and watched != row.code:
                     leave_room(watched)
                 subscription = (row.code, player["id"])
@@ -1069,6 +1152,8 @@ def create_app(config=None):
                 lobby_departures.pop(subscription, None)
                 join_room(row.code)
                 presence(*subscription, away=False)
+                if watched:
+                    announce_spectators(watched, row.payload if watched == row.code else None)
             return {"ok": True}
         except (PermissionError, LookupError, AccountsUnavailable):
             return {"error": "Join this table first."}

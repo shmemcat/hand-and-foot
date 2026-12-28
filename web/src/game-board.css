@@ -116,30 +116,35 @@
     min-height: var(--table-piles-height);
   }
   .game-page > .game-header {
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) auto auto;
     grid-template-rows: 38px minmax(0, 1fr);
+    column-gap: 16px;
     padding-bottom: 0;
     border-bottom: 0;
   }
   .game-header > .round-controls,
   .game-header > .game-menu-controls {
-    grid-area: 1 / 1;
+    grid-row: 1;
     align-self: start;
     justify-self: end;
   }
   .game-header > .round-controls {
+    grid-column: 2;
     display: block;
-    margin: 3px 100px 0 0;
+    margin: 3px 0 0;
+  }
+  .game-header > .game-menu-controls {
+    grid-column: 3;
   }
   .game-header > .piles-row {
-    grid-area: 1 / 1 / 3;
+    grid-area: 1 / 1 / 3 / 2;
     justify-self: start;
     /* Center both piles within the full desktop logo's width. */
     width: 172px;
     z-index: 1;
   }
   .desktop-player-navigation {
-    grid-area: 2 / 1;
+    grid-area: 2 / 1 / 3 / -1;
     display: flex;
     align-items: center;
     min-width: 0;
@@ -1835,5 +1840,192 @@
   }
   :where(:root:not([data-motion-override="true"])) .turn-message.inactivity-shake > p {
     animation: none;
+  }
+}
+
+/* Laptop & short-desktop viewport height scaling:
+   Scales frame chrome, header, closed books, open meld stacks, and hand dock
+   together so a full tableau of closed books + 6-card open melds stays visible
+   without clipping down to ~650px viewport heights. */
+@media (min-width: 769px) and (max-height: 990px) {
+  .site-frame.table-frame:has(.game-page) {
+    --hf-frame-my: clamp(4px, calc(-14px + 2.8dvh), 20px);
+    --hf-frame-pt: clamp(10px, calc(-18px + 4.4dvh), 35px);
+    --hf-frame-pb: clamp(8px, calc(-6px + 2.2dvh), 20px);
+    --hf-nav-mb: clamp(4px, calc(-10px + 2.2dvh), 18px);
+    margin-block: var(--hf-frame-my);
+    padding-top: var(--hf-frame-pt);
+    padding-bottom: var(--hf-frame-pb);
+  }
+
+  .table-frame:has(.game-page) .site-nav {
+    margin-bottom: var(--hf-nav-mb);
+  }
+
+  .game-page,
+  .opening-board > .game-page {
+    --hf-card-w: clamp(46px, calc(18px + 4.4dvh), 62px);
+    --hf-card-h: calc(var(--hf-card-w) * 1.403);
+    --hf-closed-card-h: clamp(50px, calc(-16px + 10.4dvh), 87px);
+    --hf-closed-card-w: calc(var(--hf-closed-card-h) * 0.713);
+    --hf-closed-row-h: calc(
+      var(--hf-closed-card-h) + clamp(38px, calc(16px + 3.4dvh), 51px)
+    );
+    --meld-card-h: clamp(66px, calc(-10px + 11.8dvh), 106px);
+    --meld-card-w: calc(var(--meld-card-h) * 0.717);
+    --meld-layer-step: clamp(14px, calc(-5px + 3dvh), 25px);
+    --hf-melds-gap: clamp(6px, calc(0px + 1dvh), 10px);
+    --hf-header-height: clamp(98px, calc(42px + 8.8dvh), 128px);
+    --table-browser-height: clamp(46px, calc(16px + 4.7dvh), 62px);
+    --table-settlement-height: clamp(34px, calc(8px + 4.1dvh), 49px);
+    --table-hand-height: clamp(146px, calc(26px + 18.8dvh), 215px);
+    --hf-chrome-budget: calc(
+      var(--hf-frame-my) * 2 + var(--hf-frame-pt) + var(--hf-frame-pb) +
+        var(--hf-nav-mb) + 56px
+    );
+    --table-piles-height: clamp(
+      264px,
+      calc(
+        100dvh - var(--hf-chrome-budget) - var(--hf-header-height) -
+          var(--table-browser-height) - var(--table-hand-height)
+      ),
+      420px
+    );
+    grid-template-rows: var(--hf-header-height) auto var(--table-browser-height)
+      var(--table-hand-height);
+  }
+
+  .game-page > .board-carousel {
+    min-height: 0;
+  }
+
+  .game-page > .board-browser {
+    padding-bottom: clamp(6px, calc(-2px + 1.3dvh), 12px);
+  }
+
+  .board-browser .table-dots,
+  .board-browser .table-dots > button {
+    height: clamp(18px, calc(8px + 1.6dvh), 24px);
+  }
+
+  .opening-board > .game-page {
+    grid-template-areas:
+      "header"
+      "table"
+      "navigation"
+      "hand";
+    grid-template-rows: var(--hf-header-height) auto var(--table-browser-height)
+      var(--table-hand-height);
+  }
+
+  .board-carousel .melds {
+    gap: var(--hf-melds-gap);
+    padding-top: clamp(2px, calc(-4px + 1dvh), 8px);
+  }
+
+  .game-page .board-carousel .closed-books {
+    flex: 0 0 var(--hf-closed-row-h);
+  }
+
+  .game-page .melds:not(:has(.closed-books)) > .open-piles,
+  .game-page .melds > .empty-lane {
+    margin-top: calc(var(--hf-closed-row-h) + var(--hf-melds-gap));
+  }
+
+  .closed-card-stack > .card,
+  .red-three-stack:not(.indexed-stack) .card {
+    width: var(--hf-closed-card-w);
+    height: var(--hf-closed-card-h);
+    font-size: clamp(12px, calc(6px + 1dvh), 16px);
+  }
+
+  .red-three-stack {
+    height: var(--hf-closed-card-h);
+  }
+
+  .meld-card-stack.indexed-stack,
+  .indexed-stack > .meld-card-layers,
+  .indexed-stack .card {
+    width: var(--meld-card-w);
+  }
+
+  .indexed-stack .card {
+    height: var(--meld-card-h);
+    font-size: clamp(12px, calc(4px + 1.3dvh), 18px);
+  }
+
+  .game-page .six-card-meld .indexed-stack {
+    width: var(--meld-card-h);
+  }
+
+  .game-page .six-card-meld .meld-card-layers {
+    height: calc(var(--stack-height) - var(--meld-layer-step));
+  }
+
+  .game-page .six-card-meld .meld-card-layer:last-child > .card {
+    transform: translateY(calc(-0.4 * var(--meld-layer-step))) rotate(90deg);
+  }
+
+  .card-index {
+    top: clamp(1.5px, calc(-1px + 0.45dvh), 4px);
+    left: clamp(4px, calc(0px + 0.7dvh), 7px);
+    gap: clamp(2px, calc(-1px + 0.5dvh), 4px);
+    font-size: clamp(9.5px, calc(5.5px + 0.65dvh), 12px);
+    line-height: clamp(11px, calc(4px + 1.2dvh), 16px);
+  }
+
+  .card-index svg {
+    width: clamp(8.5px, calc(4px + 0.75dvh), 12px);
+    height: clamp(8.5px, calc(4px + 0.75dvh), 12px);
+  }
+
+  .meld-kind {
+    margin-bottom: clamp(2px, calc(-2px + 0.7dvh), 6px);
+    font-size: clamp(9.5px, calc(7px + 0.4dvh), 11px);
+    line-height: 1.25;
+  }
+
+  .game-page .open-piles .meld-count {
+    margin-top: clamp(3px, calc(-3px + 1dvh), 8px);
+    font-size: clamp(10px, calc(6px + 0.65dvh), 12px);
+  }
+
+  .game-page .closed-books .meld-count,
+  .game-page .closed-books .red-three-pile > .meld-count {
+    margin-top: clamp(3px, calc(-1px + 0.65dvh), 6px);
+  }
+
+  .game-page > .hand-dock {
+    min-height: 0;
+    padding-top: clamp(4px, calc(-4px + 1.2dvh), 12px);
+  }
+
+  .game-page .empty-hand {
+    min-height: clamp(80px, calc(10px + 11dvh), 134px);
+  }
+
+  .game-header .card-small,
+  .game-header .empty-card {
+    width: var(--hf-card-w);
+    height: var(--hf-card-h);
+  }
+
+  .game-header .draw-pile {
+    gap: clamp(8px, calc(-2px + 1.6dvh), 17px);
+  }
+
+  .game-page .hand-scroll {
+    padding-top: clamp(4px, calc(-6px + 1.6dvh), 14px);
+    padding-bottom: 3px;
+  }
+
+  .game-page .hand-scroll .card {
+    width: var(--hf-card-w);
+    height: var(--hf-card-h);
+  }
+
+  .game-page .hand-actions {
+    --hand-action-height: clamp(30px, calc(16px + 2.2dvh), 38px);
+    padding-top: clamp(3px, calc(-4px + 1.1dvh), 10px);
   }
 }

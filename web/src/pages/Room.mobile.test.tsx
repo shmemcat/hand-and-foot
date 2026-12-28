@@ -631,3 +631,29 @@ it.each(
     );
   },
 );
+
+it("hides the spectator box on mobile multiplayer tables", async () => {
+  const snapshot = mobileTableFixture(24);
+  snapshot.playMode = "online";
+  snapshot.spectators = {
+    users: [{ name: "Emily", icon: "cat", you: false }],
+    guestCount: 2,
+  };
+  vi.mocked(getRoom).mockResolvedValue(snapshot);
+  vi.mocked(command).mockResolvedValue(snapshot);
+  await act(async () =>
+    render(
+      <MemoryRouter initialEntries={["/room/MOBILE-PREVIEW"]}>
+        <Shell>
+          <Routes>
+            <Route path="/room/:code" element={<Room />} />
+          </Routes>
+        </Shell>
+      </MemoryRouter>,
+    ),
+  );
+  expect(
+    screen.getByRole("button", { name: /your hand.*open hand/i }),
+  ).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /spectator/i })).toBeNull();
+});

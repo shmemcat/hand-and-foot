@@ -1,19 +1,24 @@
 import type { ReactNode } from "react";
-import type { Snapshot } from "../types";
+import type { Snapshot, SpectatorSummary } from "../types";
 import { useGameMenuPopover } from "../hooks/useGameMenuPopover";
 import { ScoringCheatSheet } from "./ScoringCheatSheet";
+import { SpectatorsBox } from "./SpectatorsBox";
 
 export function GameMenu({
   snapshot,
   onView,
   onScores,
   onLeave,
+  spectators,
+  showSpectators = false,
   children,
 }: {
   snapshot: Snapshot;
   onView: (side: number) => void;
   onScores: () => void;
   onLeave: () => void;
+  spectators?: SpectatorSummary;
+  showSpectators?: boolean;
   children?: ReactNode;
 }) {
   const { menu, panel, close, open } = useGameMenuPopover();
@@ -25,6 +30,7 @@ export function GameMenu({
   const canConcede = !snapshot.spectating && snapshot.phase !== "finished";
   return (
     <div className="game-menu-controls">
+      {showSpectators && <SpectatorsBox spectators={spectators} />}
       <ScoringCheatSheet />
       <details className="game-menu" ref={menu}>
         <summary
