@@ -55,19 +55,18 @@ export function AchievementBadge({
       {open && (
         <div className="achievement-tooltip" id={id} role="tooltip">
           {!hidden && achievement.tier && (
-            <small className="achievement-tooltip-tier">
+            <span
+              className={`achievement-tooltip-tier tier-${achievement.tier}`}
+            >
               {achievement.tier}
-            </small>
-          )}
-          <strong>{name}</strong>
-          <span>{description}</span>
-          {!hidden && achievement.flavorText && (
-            <span className="achievement-tooltip-flavor">
-              {achievement.flavorText}
             </span>
           )}
+          <strong className="achievement-tooltip-name">{name}</strong>
+          <span className="achievement-tooltip-desc">{description}</span>
           {!hidden && achievement.progress && (
-            <small>{achievement.progress}</small>
+            <small className="achievement-tooltip-meta">
+              {achievement.progress}
+            </small>
           )}
         </div>
       )}
