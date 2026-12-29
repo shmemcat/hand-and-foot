@@ -187,9 +187,11 @@ export function Room() {
   const autoScoreErrorKey = useRef("");
   const [staleScoreKey, setStaleScoreKey] = useState("");
   const [removed, setRemoved] = useState(false);
+  const removedRef = useRef(false);
   const refreshing = useRef<{
     code: string;
   } | null>(null);
+  const refreshAgain = useRef(false);
   const [leaving, setLeaving] = useState(false);
   const live = useRef(true);
   const roomSocket = useRef<Socket | undefined>(undefined);
@@ -579,8 +581,11 @@ export function Room() {
         setResultsHidden(true);
     },
   );
-  const refresh = useCallback(async () => {
-    if (refreshing.current?.code === code) return;
+  const refresh = useCallback(async (queueIfBusy = false) => {
+    if (refreshing.current?.code === code) {
+      if (queueIfBusy) refreshAgain.current = true;
+      return;
+    }
     const pending = { code };
     refreshing.current = pending;
     const spectatorSeqBefore = spectatorSocketSeq.current;
@@ -621,15 +626,32 @@ export function Room() {
           setSnapshot(null);
           setSelected([]);
           setDrafts([]);
-          if (error.code === "SEAT_REMOVED") setRemoved(true);
+          if (error.code === "SEAT_REMOVED") {
+            removedRef.current = true;
+            setRemoved(true);
+          }
         }
-        if (error instanceof GameApiError && error.code === "TABLE_IN_PROGRESS")
+        if (error instanceof GameApiError && error.code === "TABLE_IN_PROGRESS") {
+          refreshAgain.current = false;
           navigate("/play", { replace: true });
+        }
         autoScoreErrorKey.current = "";
         setError((error as Error).message);
       }
     } finally {
-      if (refreshing.current === pending) refreshing.current = null;
+      if (refreshing.current === pending) {
+        refreshing.current = null;
+        const shouldRefreshAgain = refreshAgain.current;
+        refreshAgain.current = false;
+        if (
+          shouldRefreshAgain &&
+          live.current &&
+          currentCode.current === code &&
+          !removedRef.current
+        ) {
+          void refresh();
+        }
+      }
     }
   }, [code, accept, user?.name, navigate]);
   useEffect(() => {
@@ -643,7 +665,9 @@ export function Room() {
     spectatorSocketSeq.current = 0;
     setSpectators({ users: [], guestCount: 0 });
     setError("");
+    removedRef.current = false;
     setRemoved(false);
+    refreshAgain.current = false;
     setDrafts([]);
     setSelected([]);
     void refresh();
@@ -692,7 +716,7 @@ export function Room() {
           if (reply?.ok && !reply.error) {
             socketLive = true;
             setConnection("live");
-            if (retry) void refresh();
+            if (retry || refreshing.current?.code === code) void refresh(true);
             return;
           }
           socketLive = false;
@@ -736,7 +760,7 @@ export function Room() {
       }
       socketConnected = true;
       subscribe(false);
-      void refresh();
+      void refresh(latestSnapshotRef.current !== null);
     });
     socket.on("disconnect", () => {
       if (disposed) return;
@@ -769,7 +793,7 @@ export function Room() {
       }
     });
     socket.on("handandfoot:updated", () => {
-      if (!disposed) void refresh();
+      if (!disposed) void refresh(true);
     });
     socket.on(
       "handandfoot:spectators",
@@ -787,6 +811,7 @@ export function Room() {
     );
     return () => {
       live.current = false;
+      refreshAgain.current = false;
       teardown();
       if (stopLiveConnection.current === teardown) {
         stopLiveConnection.current = undefined;
@@ -989,7 +1014,7 @@ export function Room() {
         autoScoreErrorKey.current = autoScore ? attemptedScoreKey : "";
         setError((error as Error).message);
       }
-      void refresh();
+      void refresh(true);
     } finally {
       setBusy(false);
     }

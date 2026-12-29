@@ -4652,3 +4652,107 @@ it("uses compact desktop CSS variables for open and closed red-three stacks", as
     "calc(var(--hf-closed-card-w, 62px) + 6px)",
   );
 });
+
+it("re-runs refresh when handandfoot:updated arrives while a refresh is in flight and skips follow-up after SEAT_REMOVED", async () => {
+  const handlers: Record<string, (payload?: unknown) => void> = {};
+  const disconnect = vi.fn();
+  ioMock.mockReturnValueOnce({
+    on: vi.fn((event: string, fn: (payload?: unknown) => void) => {
+      handlers[event] = fn;
+    }),
+    emit: vi.fn(
+      (
+        event: string,
+        _payload?: unknown,
+        ack?: (reply: { ok?: boolean; error?: string }) => void,
+      ) => {
+        if (event === "handandfoot:subscribe") ack?.({ ok: true });
+      },
+    ),
+    disconnect,
+    connect: vi.fn(),
+    active: true,
+  });
+
+  const rev1: Snapshot = {
+    ...fixture(),
+    playMode: "online",
+    revision: 1,
+    stockCount: 100,
+  };
+  const rev2: Snapshot = {
+    ...rev1,
+    revision: 2,
+    stockCount: 94,
+  };
+  const rev3: Snapshot = {
+    ...rev1,
+    revision: 3,
+    stockCount: 88,
+  };
+
+  let resolveInFlight!: (snap: Snapshot) => void;
+  let rejectRemoval!: (err: Error) => void;
+
+  vi.mocked(getRoom).mockReset();
+  vi.mocked(getRoom)
+    .mockResolvedValueOnce(rev1)
+    .mockResolvedValueOnce(rev1)
+    .mockImplementationOnce(
+      () =>
+        new Promise<Snapshot>((resolve) => {
+          resolveInFlight = resolve;
+        }),
+    )
+    .mockResolvedValueOnce(rev3)
+    .mockImplementationOnce(
+      () =>
+        new Promise<Snapshot>((_resolve, reject) => {
+          rejectRemoval = reject;
+        }),
+    );
+
+  await act(async () => openRoom());
+  expect(getRoom).toHaveBeenCalledTimes(1);
+
+  // Connect live socket so 3-second polling fallback is paused.
+  await act(async () => {
+    handlers["connect"]?.();
+  });
+  expect(getRoom).toHaveBeenCalledTimes(2);
+
+  // First update starts an in-flight refresh (call #3); while in flight, another update arrives.
+  act(() => {
+    handlers["handandfoot:updated"]?.();
+  });
+  expect(getRoom).toHaveBeenCalledTimes(3);
+  act(() => {
+    handlers["handandfoot:updated"]?.();
+  });
+  expect(getRoom).toHaveBeenCalledTimes(3);
+
+  // Resolving call #3 with rev2 must automatically trigger call #4 and catch up to rev3.
+  await act(async () => {
+    resolveInFlight(rev2);
+  });
+  await waitFor(() => expect(getRoom).toHaveBeenCalledTimes(4));
+  expect(await screen.findByText("88")).toBeTruthy();
+
+  // If an in-flight refresh fails with SEAT_REMOVED while another update arrived,
+  // removedRef prevents a spurious follow-up refresh.
+  act(() => {
+    handlers["handandfoot:updated"]?.();
+  });
+  expect(getRoom).toHaveBeenCalledTimes(5);
+  act(() => {
+    handlers["handandfoot:updated"]?.();
+  });
+  await act(async () => {
+    rejectRemoval(
+      new GameApiError("The host removed you from this lobby.", 403, "SEAT_REMOVED"),
+    );
+  });
+  expect(screen.getByText("The host removed you from this lobby.")).toBeTruthy();
+  expect(disconnect).toHaveBeenCalledTimes(1);
+  expect(getRoom).toHaveBeenCalledTimes(5);
+});

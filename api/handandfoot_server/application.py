@@ -9,7 +9,7 @@ import re
 import secrets
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from flask import Flask, g, jsonify, request, session
 from flask_socketio import ConnectionRefusedError as SocketConnectionRefusedError, SocketIO, join_room, leave_room
 from sqlalchemy import text
@@ -136,6 +136,7 @@ def create_app(config=None):
     eio = socketio.server.eio
     eio_pending = [0]
     eio_connect_state = threading.local()
+    orig_eio_handle_request = eio.handle_request
     orig_eio_handle_connect = eio._handle_connect
     orig_eio_connect = eio.handlers["connect"]
     orig_eio_disconnect = eio.handlers["disconnect"]
@@ -168,6 +169,17 @@ def create_app(config=None):
         ]
         return bad
 
+    def _send_bad_websocket_request(environ, start_response, message="Invalid websocket upgrade"):
+        bad = _bad_websocket_request(message)
+        cors_headers = []
+        if eio.cors_allowed_origins != []:
+            origin = environ.get("HTTP_ORIGIN")
+            allowed_origins = eio._cors_allowed_origins(environ) if origin else None
+            if not origin or allowed_origins is None or origin in allowed_origins:
+                cors_headers = eio._cors_headers(environ)
+        start_response(bad["status"], bad["headers"] + cors_headers)
+        return [bad["response"]]
+
     def _has_websocket_upgrade_headers(environ):
         upgrade = (environ.get("HTTP_UPGRADE") or "").strip().lower()
         connections = [
@@ -175,6 +187,50 @@ def create_app(config=None):
             for part in (environ.get("HTTP_CONNECTION") or "").split(",")
         ]
         return upgrade == "websocket" and "upgrade" in connections
+
+    def _has_websocket_handshake_headers(environ):
+        version = (environ.get("HTTP_SEC_WEBSOCKET_VERSION") or "").strip()
+        key = (environ.get("HTTP_SEC_WEBSOCKET_KEY") or "").strip()
+        return _has_websocket_upgrade_headers(environ) and version == "13" and bool(key)
+
+    def _guarded_eio_handle_request(environ, start_response):
+        sid = None
+        if environ.get("REQUEST_METHOD") == "GET":
+            query = parse_qs(environ.get("QUERY_STRING", ""))
+            sid = query["sid"][0] if "sid" in query else None
+            transport = query.get("transport", ["polling"])[0]
+            if sid is not None:
+                if transport == "websocket" and not _has_websocket_handshake_headers(environ):
+                    return _send_bad_websocket_request(environ, start_response)
+                upgrade_header = (environ.get("HTTP_UPGRADE") or "").strip().lower()
+                if _has_websocket_upgrade_headers(environ) or upgrade_header == "websocket":
+                    if _has_websocket_upgrade_headers(environ) and not _has_websocket_handshake_headers(environ):
+                        return _send_bad_websocket_request(environ, start_response)
+                    with lock:
+                        sock = eio.sockets.get(sid)
+                    if sock is not None and (
+                        getattr(sock, "upgraded", False)
+                        or getattr(sock, "upgrading", False)
+                    ):
+                        return _send_bad_websocket_request(environ, start_response)
+        response_started = False
+
+        def tracking_start_response(*args, **kwargs):
+            nonlocal response_started
+            response_started = True
+            return start_response(*args, **kwargs)
+
+        try:
+            return orig_eio_handle_request(environ, tracking_start_response)
+        except WebSocketProtocolError:
+            if sid is not None:
+                with lock:
+                    sock = eio.sockets.get(sid)
+                if sock is not None and not getattr(sock, "upgraded", False):
+                    sock.upgrading = False
+            if response_started:
+                raise
+            return _send_bad_websocket_request(environ, start_response)
 
     def _guarded_eio_handle_connect(environ, start_response, transport, jsonp_index=None):
         if transport == "websocket" and not _has_websocket_upgrade_headers(environ):
@@ -198,6 +254,8 @@ def create_app(config=None):
                         "code": "SOCKET_CAPACITY",
                     }).encode("utf-8"),
                 }
+            if transport == "websocket" and not _has_websocket_handshake_headers(environ):
+                return _bad_websocket_request()
             eio_pending[0] += 1
             eio_connect_state.reserved = True
             eio_connect_state.eio_sid = None
@@ -254,6 +312,7 @@ def create_app(config=None):
             if not has_other_namespace:
                 _close_eio_session(eio_sid)
 
+    eio.handle_request = _guarded_eio_handle_request
     eio._handle_connect = _guarded_eio_handle_connect
     eio.on("connect", _guarded_eio_connect)
     eio.on("disconnect", _guarded_eio_disconnect)
@@ -427,6 +486,8 @@ def create_app(config=None):
         now = time.monotonic()
         cutoff = now - SOCKET_RATE_WINDOW
         with lock:
+            if sid not in active_sockets:
+                return False
             queue = socket_limits[sid]
             while queue and queue[0] < cutoff:
                 queue.popleft()
@@ -629,6 +690,7 @@ def create_app(config=None):
         emit_spectator_deliveries(deliveries)
 
     def disconnect_principal(principal):
+        rooms_to_leave = []
         with lock:
             sids = [sid for sid, actor_key in list(socket_actors.items()) if actor_key == principal]
             affected_watched = set()
@@ -640,12 +702,19 @@ def create_app(config=None):
                 spectator_profiles.pop(sid, None)
                 if watched:
                     affected_watched.add(watched)
+                    rooms_to_leave.append((watched, sid))
                 previous = subscriptions.pop(sid, None)
                 if previous:
                     lobby_departures.pop(previous, None)
+                    rooms_to_leave.append((previous[0], sid))
             deliveries = []
             for watched in affected_watched:
                 deliveries.extend(spectator_deliveries(watched))
+        for room_code, sid in rooms_to_leave:
+            try:
+                leave_room(room_code, sid=sid, namespace=NAMESPACE)
+            except Exception:
+                app.logger.debug("Room leave skipped for %s", sid, exc_info=True)
         emit_spectator_deliveries(deliveries)
         for sid in sids:
             try:
@@ -1208,11 +1277,31 @@ def create_app(config=None):
             deliveries = []
             updates = []
             with lock:
+                if (
+                    request.sid not in active_sockets
+                    or socket_actors.get(request.sid) != key
+                    or not socketio.server.manager.is_connected(request.sid, NAMESPACE)
+                ):
+                    raise PermissionError("Reconnect after your account changes.")
                 row = room_for(values["code"])
                 if can_spectate(row.payload, actor()):
-                    previous_watched, update = unsubscribe(request.sid)
-                    if update is not None:
-                        updates.append(update)
+                    try:
+                        join_room(row.code)
+                    except ValueError:
+                        raise PermissionError("Reconnect after your account changes.")
+                    previous_watched = spectator_rooms.pop(request.sid, None)
+                    spectator_profiles.pop(request.sid, None)
+                    if previous_watched and previous_watched != row.code:
+                        leave_room(previous_watched, sid=request.sid, namespace=NAMESPACE)
+                    previous_sub = subscriptions.pop(request.sid, None)
+                    if previous_sub:
+                        if previous_sub[0] != row.code:
+                            leave_room(previous_sub[0], sid=request.sid, namespace=NAMESPACE)
+                        if previous_sub not in subscriptions.values():
+                            update = presence(*previous_sub, away=True)
+                            if update is not None:
+                                updates.append(update)
+                            schedule_lobby_disconnect(*previous_sub)
                     spectator_rooms[request.sid] = row.code
                     if user is not None:
                         spectator_profiles[request.sid] = {
@@ -1226,28 +1315,33 @@ def create_app(config=None):
                             "name": None,
                             "icon": None,
                         }
-                    join_room(row.code)
                     if previous_watched and previous_watched != row.code:
                         deliveries.extend(spectator_deliveries(previous_watched))
                     deliveries.extend(spectator_deliveries(row.code, row.payload))
                 else:
                     player = member(row.payload, actor())
+                    subscription = (row.code, player["id"])
+                    try:
+                        join_room(row.code)
+                    except ValueError:
+                        raise PermissionError("Reconnect after your account changes.")
                     watched = spectator_rooms.pop(request.sid, None)
                     spectator_profiles.pop(request.sid, None)
                     if watched and watched != row.code:
                         leave_room(watched, sid=request.sid, namespace=NAMESPACE)
-                    subscription = (row.code, player["id"])
                     previous = subscriptions.get(request.sid)
                     if previous and previous != subscription:
-                        previous_watched, update = unsubscribe(request.sid)
-                        if update is not None:
-                            updates.append(update)
-                        if previous_watched and previous_watched != watched:
-                            deliveries.extend(spectator_deliveries(previous_watched))
+                        subscriptions.pop(request.sid, None)
+                        if previous[0] != row.code:
+                            leave_room(previous[0], sid=request.sid, namespace=NAMESPACE)
+                        if previous not in subscriptions.values():
+                            update = presence(*previous, away=True)
+                            if update is not None:
+                                updates.append(update)
+                            schedule_lobby_disconnect(*previous)
                     subscriptions[request.sid] = subscription
                     empty_lobbies.pop(row.code, None)
                     lobby_departures.pop(subscription, None)
-                    join_room(row.code)
                     update = presence(*subscription, away=False)
                     if update is not None:
                         updates.append(update)

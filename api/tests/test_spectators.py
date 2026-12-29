@@ -825,3 +825,203 @@ def test_resolve_identity_clears_subscriptions_lobby_departures_and_leaves_room(
     assert (merge_code, False) in leave_calls
     assert not guest2_sock.is_connected(NAMESPACE)
     assert scheduled == []
+
+
+def test_subscribe_disconnect_race_and_socket_guard_no_leak(accounts_app, monkeypatch):
+    import time
+    from handandfoot_server import application as app_module
+
+    host, host_auth = client(accounts_app)
+    host.set_cookie("cards_session", "1")
+    host.get(ROOT + "/session")
+    room = create(host, host_auth)
+    code = room["code"]
+    assert move(host, host_auth, room, "start").status_code == 200
+
+    zoe, zoe_auth = client(accounts_app)
+    zoe.set_cookie("cards_session", "2")
+    zoe.get(ROOT + "/session")
+
+    socketio = accounts_app.extensions["socketio"]
+    provider = accounts_app.extensions["accounts"]
+    active_sockets = accounts_app.extensions["active_sockets"]
+
+    # Case 1: Spectator disconnects during subscribe (mid-resolve_identity) ->
+    # subscribe returns error without raising ValueError or leaking ghost spectators.
+    zoe_sock = _connect_socket(accounts_app, zoe, zoe_auth)
+    zoe_sid = socketio.server.manager.sid_from_eio_sid(zoe_sock.eio_sid, NAMESPACE)
+    assert zoe_sid in active_sockets
+
+    orig_cookie_user = provider.cookie_user
+    disconnect_once = {"done": False}
+
+    def disconnect_mid_subscribe():
+        result = orig_cookie_user()
+        if not disconnect_once["done"] and result is not None and result.id == 2:
+            disconnect_once["done"] = True
+            zoe_sock.disconnect(namespace=NAMESPACE)
+        return result
+
+    monkeypatch.setattr(provider, "cookie_user", disconnect_mid_subscribe)
+    reply = zoe_sock.emit("handandfoot:subscribe", {"code": code}, namespace=NAMESPACE, callback=True)
+    monkeypatch.setattr(provider, "cookie_user", orig_cookie_user)
+    assert reply == {"error": "Join this table first."}
+    assert zoe_sid not in active_sockets
+    assert host.get(f"{ROOT}/rooms/{code}").json["spectators"] == {"guestCount": 0, "users": []}
+
+    # Case 2: Late socket_guard(sid) call for a disconnected sid returns False and does not
+    # resurrect a leaked deque in socket_limits.
+    wrapped_handler = socketio.server.handlers[NAMESPACE]["handandfoot:subscribe"]
+    subscribe_handler = dict(
+        zip(
+            wrapped_handler.__code__.co_freevars,
+            (cell.cell_contents for cell in wrapped_handler.__closure__),
+        )
+    )["handler"]
+    closure_vars = dict(
+        zip(
+            subscribe_handler.__code__.co_freevars,
+            (cell.cell_contents for cell in subscribe_handler.__closure__),
+        )
+    )
+    socket_guard = closure_vars["socket_guard"]
+    guard_vars = dict(
+        zip(
+            socket_guard.__code__.co_freevars,
+            (cell.cell_contents for cell in socket_guard.__closure__),
+        )
+    )
+    socket_limits = guard_vars["socket_limits"]
+    assert zoe_sid not in socket_limits
+    assert socket_guard(zoe_sid) is False
+    assert zoe_sid not in socket_limits
+
+    # Case 3: manager.pre_disconnect() runs mid-subscribe before socket_disconnect acquires lock ->
+    # outer socket_actors check still passes, then is_connected() returns False inside lock and
+    # rejects without mutating spectator state.
+    zoe_sock_pre = _connect_socket(accounts_app, zoe, zoe_auth)
+    zoe_sid_pre = socketio.server.manager.sid_from_eio_sid(zoe_sock_pre.eio_sid, NAMESPACE)
+    pre_disconnect_once = {"done": False}
+
+    def pre_disconnect_mid_subscribe():
+        result = orig_cookie_user()
+        if not pre_disconnect_once["done"] and result is not None and result.id == 2:
+            pre_disconnect_once["done"] = True
+            socketio.server.manager.pre_disconnect(zoe_sid_pre, NAMESPACE)
+        return result
+
+    monkeypatch.setattr(provider, "cookie_user", pre_disconnect_mid_subscribe)
+    assert zoe_sock_pre.emit("handandfoot:subscribe", {"code": code}, namespace=NAMESPACE, callback=True) == {
+        "error": "Join this table first.",
+    }
+    monkeypatch.setattr(provider, "cookie_user", orig_cookie_user)
+    assert host.get(f"{ROOT}/rooms/{code}").json["spectators"] == {"guestCount": 0, "users": []}
+    zoe_sock_pre.disconnect(namespace=NAMESPACE)
+
+    # Case 3: join_room() raises ValueError (e.g. concurrent pre_disconnect) in both
+    # spectator and player branches -> caught as PermissionError without mutating state.
+    zoe_sock2 = _connect_socket(accounts_app, zoe, zoe_auth)
+    orig_join_room = app_module.join_room
+
+    def failing_join_room(*_args, **_kwargs):
+        raise ValueError("sid is not connected to requested namespace")
+
+    monkeypatch.setattr(app_module, "join_room", failing_join_room)
+    assert zoe_sock2.emit("handandfoot:subscribe", {"code": code}, namespace=NAMESPACE, callback=True) == {
+        "error": "Join this table first.",
+    }
+    assert host.get(f"{ROOT}/rooms/{code}").json["spectators"] == {"guestCount": 0, "users": []}
+
+    # Player branch: failed join_room must not leak into subscriptions or block storage compaction.
+    lobby_room = create(host, host_auth)
+    lobby_code = lobby_room["code"]
+    host_sock = _connect_socket(accounts_app, host, host_auth)
+    assert host_sock.emit("handandfoot:subscribe", {"code": lobby_code}, namespace=NAMESPACE, callback=True) == {
+        "error": "Join this table first.",
+    }
+    monkeypatch.setattr(app_module, "join_room", orig_join_room)
+
+    assert move(host, host_auth, lobby_room, "leave").status_code == 200
+    with accounts_app.app_context():
+        compacted = accounts_app.extensions["cleanup_storage"](now=time.time() + 10_000_000)
+        assert compacted["rooms_compacted"] >= 1
+        assert db.session.get(Room, lobby_code).payload.get("_storage_pruned") is True
+
+    zoe_sock2.disconnect(namespace=NAMESPACE)
+    host_sock.disconnect(namespace=NAMESPACE)
+
+
+def test_disconnect_principal_leaves_rooms_before_disconnect_on_dead_socket(accounts_app, monkeypatch):
+    host, host_auth = client(accounts_app)
+    host.set_cookie("cards_session", "1")
+    host.get(ROOT + "/session")
+
+    ben, ben_auth = client(accounts_app)
+    ben.set_cookie("cards_session", "3")
+    ben.get(ROOT + "/session")
+
+    zoe, zoe_auth = client(accounts_app)
+    zoe.set_cookie("cards_session", "2")
+    zoe.get(ROOT + "/session")
+
+    room = create(host, host_auth, capacity=2, scoringMode="individual")
+    code = room["code"]
+    assert ben.post(f"{ROOT}/rooms/{code}/join", headers=ben_auth, json={"name": "Ben"}).status_code == 200
+    assert move(host, host_auth, host.get(f"{ROOT}/rooms/{code}").json, "start").status_code == 200
+
+    host_sock = _connect_socket(accounts_app, host, host_auth)
+    ben_sock = _connect_socket(accounts_app, ben, ben_auth)
+    zoe_sock = _connect_socket(accounts_app, zoe, zoe_auth)
+    assert host_sock.emit("handandfoot:subscribe", {"code": code}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    assert ben_sock.emit("handandfoot:subscribe", {"code": code}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    assert zoe_sock.emit("handandfoot:subscribe", {"code": code}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    host_sock.get_received(NAMESPACE)
+
+    socketio = accounts_app.extensions["socketio"]
+    zoe_sid = socketio.server.manager.sid_from_eio_sid(zoe_sock.eio_sid, NAMESPACE)
+    ben_sid = socketio.server.manager.sid_from_eio_sid(ben_sock.eio_sid, NAMESPACE)
+    assert zoe_sid is not None and ben_sid is not None
+
+    leave_calls = []
+    orig_leave = socketio.server.leave_room
+    orig_send_packet = socketio.server._send_packet
+
+    def track_leave(sid, room_name, namespace=None):
+        leave_calls.append((sid, room_name, accounts_app.extensions["room_lock"]._is_owned()))
+        return orig_leave(sid, room_name, namespace=namespace)
+
+    def fail_send_packet(eio_sid, pkt):
+        if eio_sid in (zoe_sock.eio_sid, ben_sock.eio_sid):
+            raise RuntimeError("Socket is closed")
+        return orig_send_packet(eio_sid, pkt)
+
+    monkeypatch.setattr(socketio.server, "leave_room", track_leave)
+    monkeypatch.setattr(socketio.server, "_send_packet", fail_send_packet)
+
+    # Delete spectator Zoe while _send_packet fails: leave_room runs outside lock and removes zoe_sid.
+    res_zoe = host.post(
+        "/_internal/games/v1/handandfoot/delete-user",
+        headers={"X-Cards-Service": "accounts", "Authorization": "Bearer " + "callback-key-" * 4},
+        json={"user_id": 2, "request_id": uuid.uuid4().hex},
+    )
+    assert res_zoe.status_code == 200
+    assert (zoe_sid, code, False) in leave_calls
+    participants_after_zoe = [sid for sid, _ in socketio.server.manager.get_participants(NAMESPACE, code)]
+    assert zoe_sid not in participants_after_zoe
+    assert any(ev["spectators"] == {"guestCount": 0, "users": []} for ev in _spectator_events(host_sock))
+
+    # Delete seated player Ben while _send_packet fails: leave_room runs outside lock and removes ben_sid.
+    res_ben = host.post(
+        "/_internal/games/v1/handandfoot/delete-user",
+        headers={"X-Cards-Service": "accounts", "Authorization": "Bearer " + "callback-key-" * 4},
+        json={"user_id": 3, "request_id": uuid.uuid4().hex},
+    )
+    assert res_ben.status_code == 200
+    assert (ben_sid, code, False) in leave_calls
+    participants_after_ben = [sid for sid, _ in socketio.server.manager.get_participants(NAMESPACE, code)]
+    assert ben_sid not in participants_after_ben
+
+    monkeypatch.setattr(socketio.server, "_send_packet", orig_send_packet)
+    host_sock.disconnect(namespace=NAMESPACE)
+    ben_sock.disconnect(namespace=NAMESPACE)
+    zoe_sock.disconnect(namespace=NAMESPACE)
