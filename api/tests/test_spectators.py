@@ -1025,3 +1025,185 @@ def test_disconnect_principal_leaves_rooms_before_disconnect_on_dead_socket(acco
     host_sock.disconnect(namespace=NAMESPACE)
     ben_sock.disconnect(namespace=NAMESPACE)
     zoe_sock.disconnect(namespace=NAMESPACE)
+
+
+def test_socket_connect_concurrent_disconnect_does_not_leak_socket_actors(accounts_app, monkeypatch):
+    import http.client
+    import json
+    import threading
+    from werkzeug.serving import make_server
+
+    socketio = accounts_app.extensions["socketio"]
+    provider = accounts_app.extensions["accounts"]
+    active_sockets = accounts_app.extensions["active_sockets"]
+
+    wrapped_connect = socketio.server.handlers[NAMESPACE]["connect"]
+    connect_handler = dict(
+        zip(
+            wrapped_connect.__code__.co_freevars,
+            (cell.cell_contents for cell in wrapped_connect.__closure__),
+        )
+    )["handler"]
+    socket_actors = dict(
+        zip(
+            connect_handler.__code__.co_freevars,
+            (cell.cell_contents for cell in connect_handler.__closure__),
+        )
+    )["socket_actors"]
+
+    connect_results = []
+
+    def recording_connect(*args, **kwargs):
+        result = wrapped_connect(*args, **kwargs)
+        connect_results.append(result)
+        return result
+
+    monkeypatch.setitem(socketio.server.handlers[NAMESPACE], "connect", recording_connect)
+
+    zoe, zoe_auth = client(accounts_app)
+    zoe.set_cookie("cards_session", "2")
+    zoe.get(ROOT + "/session")
+
+    orig_cookie_user = provider.cookie_user
+
+    # Case 1: Full socket_disconnect runs while resolve_identity() is in flight.
+    def disconnect_during_connect():
+        result = orig_cookie_user()
+        sid = request.sid
+        eio_sid = socketio.server.manager.eio_sid_from_sid(sid, NAMESPACE)
+        socketio.server._handle_eio_disconnect(eio_sid, "client disconnect")
+        return result
+
+    monkeypatch.setattr(provider, "cookie_user", disconnect_during_connect)
+    sock1 = socketio.test_client(
+        accounts_app,
+        namespace=NAMESPACE,
+        flask_test_client=zoe,
+        auth={"csrf": zoe_auth["X-Handandfoot-CSRF"]},
+        headers={"Origin": "http://127.0.0.1:3004"},
+    )
+    monkeypatch.setattr(provider, "cookie_user", orig_cookie_user)
+    assert not sock1.is_connected(NAMESPACE)
+    assert connect_results == [False]
+    assert socket_actors == {}
+    assert active_sockets == set()
+
+    # Case 2: manager.pre_disconnect() runs while resolve_identity() is in flight
+    # (sid still in active_sockets, manager.is_connected() is False).
+    connect_results.clear()
+
+    def pre_disconnect_during_connect():
+        result = orig_cookie_user()
+        socketio.server.manager.pre_disconnect(request.sid, NAMESPACE)
+        return result
+
+    monkeypatch.setattr(provider, "cookie_user", pre_disconnect_during_connect)
+    sock2 = socketio.test_client(
+        accounts_app,
+        namespace=NAMESPACE,
+        flask_test_client=zoe,
+        auth={"csrf": zoe_auth["X-Handandfoot-CSRF"]},
+        headers={"Origin": "http://127.0.0.1:3004"},
+    )
+    monkeypatch.setattr(provider, "cookie_user", orig_cookie_user)
+    assert not sock2.is_connected(NAMESPACE)
+    assert connect_results == [False]
+    assert socket_actors == {}
+    assert active_sockets == set()
+
+    # Case 3: Threaded polling race — concurrent Engine.IO close POST disconnects
+    # while resolve_identity() is blocked on another thread.
+    connect_results.clear()
+    entered_cookie_user = threading.Event()
+    release_cookie_user = threading.Event()
+
+    def blocking_cookie_user():
+        result = orig_cookie_user()
+        if request.headers.get("X-Test-Block-Connect") == "1":
+            entered_cookie_user.set()
+            assert release_cookie_user.wait(timeout=5)
+        return result
+
+    monkeypatch.setattr(provider, "cookie_user", blocking_cookie_user)
+    eio = socketio.server.eio
+    server = make_server("127.0.0.1", 0, accounts_app, threaded=True)
+    port = server.server_port
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", ROOT + "/session", headers={"Cookie": "cards_session=2"})
+            resp = conn.getresponse()
+            assert resp.status == 200
+            csrf = json.loads(resp.read().decode("utf-8"))["csrf"]
+            session_cookie = resp.getheader("Set-Cookie", "").split(";", 1)[0]
+            assert session_cookie
+        finally:
+            conn.close()
+
+        cookie_header = f"{session_cookie}; cards_session=2"
+        poll_headers = {
+            "Origin": "http://127.0.0.1:3004",
+            "Cookie": cookie_header,
+            "X-Test-Block-Connect": "1",
+        }
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", "/hand-and-foot/socket.io/?EIO=4&transport=polling", headers=poll_headers)
+            resp = conn.getresponse()
+            assert resp.status == 200
+            open_packet = resp.read().decode("utf-8").split("\x1e", 1)[0]
+            poll_sid = json.loads(open_packet[1:])["sid"]
+        finally:
+            conn.close()
+
+        poll_sid_path = f"/hand-and-foot/socket.io/?EIO=4&transport=polling&sid={poll_sid}"
+        connect_post_status = []
+
+        def send_namespace_connect():
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                payload = f'40{NAMESPACE},{json.dumps({"csrf": csrf})}'
+                c.request("POST", poll_sid_path, body=payload.encode("utf-8"), headers=poll_headers)
+                r = c.getresponse()
+                r.read()
+                connect_post_status.append(r.status)
+            finally:
+                c.close()
+
+        connect_thread = threading.Thread(target=send_namespace_connect)
+        connect_thread.start()
+        assert entered_cookie_user.wait(timeout=5)
+        assert len(active_sockets) == 1
+
+        # Concurrent Engine.IO close packet runs socket_disconnect() on another thread.
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("POST", poll_sid_path, body=b"1", headers={"Origin": "http://127.0.0.1:3004", "Cookie": cookie_header})
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == 200
+        finally:
+            conn.close()
+
+        assert active_sockets == set()
+        release_cookie_user.set()
+        connect_thread.join(timeout=5)
+        assert not connect_thread.is_alive()
+        assert connect_post_status == [200]
+        assert connect_results == [False]
+        assert socket_actors == {}
+        assert active_sockets == set()
+        assert eio.sockets == {}
+    finally:
+        release_cookie_user.set()
+        monkeypatch.setattr(provider, "cookie_user", orig_cookie_user)
+        for sid, sock in list(eio.sockets.items()):
+            eio.sockets.pop(sid, None)
+            sock.close(wait=False, abort=True)
+        socketio.server.shutdown()
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=2)

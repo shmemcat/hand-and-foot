@@ -1179,6 +1179,9 @@ def create_app(config=None):
                 active_sockets.discard(sid)
             raise
         with lock:
+            if sid not in active_sockets or not socketio.server.manager.is_connected(sid, NAMESPACE):
+                active_sockets.discard(sid)
+                return False
             socket_actors[sid] = principal
         return True
 
