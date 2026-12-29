@@ -1288,7 +1288,12 @@ a {
     border-radius: 0;
   }
   .site-frame.site-home {
-    padding-bottom: 120px;
+    padding-bottom: clamp(24px, 6dvh, 80px);
+  }
+  .site-frame.site-home .cards-hub-link {
+    position: fixed;
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    left: calc(16px + env(safe-area-inset-left, 0px));
   }
   .artist-signature-link {
     display: none;
@@ -1478,19 +1483,31 @@ a {
     padding-inline: 6px;
   }
 }
-@media (max-height: 650px) and (max-width: 768px) {
+
+@media (max-height: 660px) and (max-width: 768px) {
+  .site-frame.site-home {
+    height: 100dvh;
+    min-height: 0;
+    overflow: clip;
+    padding-bottom: max(16px, env(safe-area-inset-bottom, 0px));
+  }
   .home-page {
-    margin-top: 32px;
+    margin-top: clamp(20px, calc(-60px + 15dvh), 64px);
   }
   .home-page .page-heading {
-    height: 180px;
+    height: clamp(148px, calc(-20px + 30dvh), 196px);
   }
   .home-page .page-heading > svg {
-    width: 180px;
-    height: 180px;
+    width: clamp(148px, calc(-20px + 30dvh), 196px);
+    height: clamp(148px, calc(-20px + 30dvh), 196px);
   }
-  .site-frame.site-home {
-    padding-bottom: 90px;
+  .home-page .home-menu {
+    margin-top: clamp(10px, 2dvh, 18px);
+    gap: clamp(10px, 2dvh, 16px);
+  }
+  .home-page .home-menu .button {
+    height: clamp(38px, 6.5dvh, 44px);
+    min-height: clamp(38px, 6.5dvh, 44px);
   }
 }
 @media (pointer: coarse) {
