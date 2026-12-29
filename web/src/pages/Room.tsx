@@ -2701,39 +2701,66 @@ function BoardPiles({
     () => unsortedMelds.slice().sort(compareMelds),
     [unsortedMelds],
   );
+  const closed = useMemo(
+    () => melds.filter((meld) => meld.complete),
+    [melds],
+  );
+  const open = useMemo(
+    () => melds.filter((meld) => !meld.complete),
+    [melds],
+  );
+  const redThrees = players.flatMap((player) => player.redThrees);
+  const hasRedThrees = redThrees.length > 0;
+  const showRedThrees =
+    hasRedThrees || canTargetRedThrees || stagedRedCount > 0;
+  const closedRedThrees =
+    redThrees.length >= 3 && !redThreeBonusLost && !redThreeClosing;
+  const openRedThrees = showRedThrees && !closedRedThrees;
+  const openPageCount = Math.max(
+    1,
+    Math.ceil((open.length + Number(openRedThrees)) / 3),
+  );
+  const bookPageCount = Math.max(
+    1,
+    Math.ceil((closed.length + Number(closedRedThrees)) / 4),
+  );
   const [openPage, setOpenPage] = useState(0);
   const [bookPage, setBookPage] = useState(0);
   useLayoutEffect(() => {
     if (!mobile || !motionTarget) return;
+    if (motionTarget === "reds") {
+      if (closedRedThrees) {
+        setBookPage(Math.floor(closed.length / 4));
+      } else if (openRedThrees) {
+        setOpenPage(Math.floor(open.length / 3));
+      }
+      return;
+    }
     const meld = melds.find((item) => item.id === motionTarget);
     if (!meld) return;
-    const items = melds.filter((item) => item.complete === meld.complete);
+    const items = meld.complete ? closed : open;
     (meld.complete ? setBookPage : setOpenPage)(
       Math.floor(items.indexOf(meld) / (meld.complete ? 4 : 3)),
     );
-  }, [mobile, motionTarget, melds]);
+  }, [
+    mobile,
+    motionTarget,
+    melds,
+    open,
+    closed,
+    openRedThrees,
+    closedRedThrees,
+  ]);
   const openSwipe = useSwipePages(
     mobile && !motionTarget,
-    Math.min(
-      openPage,
-      Math.max(
-        0,
-        Math.ceil(melds.filter((meld) => !meld.complete).length / 3) - 1,
-      ),
-    ),
-    Math.max(1, Math.ceil(melds.filter((meld) => !meld.complete).length / 3)),
+    Math.min(openPage, openPageCount - 1),
+    openPageCount,
     setOpenPage,
   );
   const bookSwipe = useSwipePages(
     mobile && !motionTarget,
-    Math.min(
-      bookPage,
-      Math.max(
-        0,
-        Math.ceil(melds.filter((meld) => meld.complete).length / 4) - 1,
-      ),
-    ),
-    Math.max(1, Math.ceil(melds.filter((meld) => meld.complete).length / 4)),
+    Math.min(bookPage, bookPageCount - 1),
+    bookPageCount,
     setBookPage,
   );
   const pileScope = players.map((player) => player.id).join(":");
@@ -2742,22 +2769,14 @@ function BoardPiles({
   const bookSweepRef = useHorizontalWheel(!mobile, pileRevision);
   usePageSweep(openSweepRef, mobile && !motionTarget, openPage, pileScope);
   usePageSweep(bookSweepRef, mobile && !motionTarget, bookPage, pileScope);
-  const closed = melds.filter((meld) => meld.complete);
-  const open = melds.filter((meld) => !meld.complete);
-  const redThrees = players.flatMap((player) => player.redThrees);
-  const hasRedThrees = redThrees.length > 0;
-  const showRedThrees =
-    hasRedThrees || canTargetRedThrees || stagedRedCount > 0;
-  const closedRedThrees =
-    redThrees.length >= 3 && !redThreeBonusLost && !redThreeClosing;
   const redOffset = Math.min(3, 12 / Math.max(1, redThrees.length - 1));
   const redLayerScale =
     !mobile && redThrees.length > 5
       ? Math.min(1, 4 / (redThrees.length - 1))
       : 1;
-  const redCardHeightExpr = mobile ? "106px" : "var(--meld-card-h, 106px)";
+  const redCardHeightExpr = mobile ? "86px" : "var(--meld-card-h, 106px)";
   const redStepExpr = mobile
-    ? "25px"
+    ? "17px"
     : redLayerScale < 1
       ? `calc(var(--meld-layer-step, 25px) * ${redLayerScale})`
       : "var(--meld-layer-step, 25px)";
@@ -2775,24 +2794,32 @@ function BoardPiles({
               !restingClosedReds,
       );
     const pageSize = isClosed ? 4 : 3;
-    const pageCount = Math.max(1, Math.ceil(items.length / pageSize));
-    const focusIndex = motionTarget
-      ? items.findIndex((item) => item.id === motionTarget)
-      : -1;
+    const pageCount = Math.max(1, Math.ceil(count / pageSize));
+    const focusIndex =
+      motionTarget === "reds"
+        ? includeRedThrees
+          ? items.length
+          : -1
+        : motionTarget
+          ? items.findIndex((item) => item.id === motionTarget)
+          : -1;
     const page =
       focusIndex >= 0
         ? Math.floor(focusIndex / pageSize)
         : Math.min(isClosed ? bookPage : openPage, pageCount - 1);
-    const visible = mobile
-      ? items.slice(page * pageSize, (page + 1) * pageSize)
-      : items;
+    const start = page * pageSize;
+    const end = start + pageSize;
+    const visible = mobile ? items.slice(start, end) : items;
+    const showRedThreeOnPage =
+      includeRedThrees &&
+      (!mobile || (items.length >= start && items.length < end));
     return (
       count > 0 && (
         <MobilePileSection mobile={mobile} closed={isClosed}>
           {mobile && (
             <div className="mobile-pile-heading">
               <span>
-                {label} <small>· {items.length}</small>
+                {label} <small>· {count}</small>
               </span>
               {pageCount > 1 && (
                 <div className="mobile-pile-pagination">
@@ -2854,7 +2881,7 @@ function BoardPiles({
                   cardPoints={cardPoints}
                 />
               ))}
-              {includeRedThrees && (
+              {showRedThreeOnPage && (
                 <div
                   className={`red-three-pile ${canTargetRedThrees ? "legal-target" : ""}`}
                   role="group"

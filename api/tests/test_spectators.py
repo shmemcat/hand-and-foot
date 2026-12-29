@@ -17,6 +17,7 @@ class SpectatorAccounts:
             "2": ("zoe", "crown"),
             "3": ("Ben", "dragon"),
         }
+        self.card_backs = {}
 
     def refresh(self):
         pass
@@ -27,7 +28,13 @@ class SpectatorAccounts:
         if not value or value not in self.profiles:
             return None
         name, icon = self.profiles[value]
-        return AccountIdentity(int(value), name, icon, True, "single-leaves")
+        return AccountIdentity(
+            int(value),
+            name,
+            icon,
+            True,
+            self.card_backs.get(value, "single-leaves"),
+        )
 
 
 @pytest.fixture
@@ -414,7 +421,10 @@ def test_left_and_conceded_players_leave_subscriptions_and_allow_storage_cleanup
 
     bob_game = bob.get(f"{ROOT}/rooms/{code3}").json
     assert move(bob, bob_auth, bob_game, "concede").status_code == 200
-    assert bob_sock.get_received(NAMESPACE) == []
+    assert [e["name"] for e in bob_sock.get_received(NAMESPACE)] == ["handandfoot:updated"]
+    after_concede = bob.get(f"{ROOT}/rooms/{code3}")
+    assert after_concede.status_code == 403
+    assert after_concede.json["code"] == "SEAT_REMOVED"
 
     eve_sock2 = _connect_socket(accounts_app, eve, eve_auth)
     assert eve_sock2.emit("handandfoot:subscribe", {"code": code3}, namespace=NAMESPACE, callback=True) == {"ok": True}
@@ -422,13 +432,15 @@ def test_left_and_conceded_players_leave_subscriptions_and_allow_storage_cleanup
     assert bob_sock.get_received(NAMESPACE) == []
     eve_sock2.disconnect(namespace=NAMESPACE)
 
-    # Case 3: conceding closes a 2-player game and Bob's open socket must not block storage cleanup.
+    # Case 3: conceding closes a 2-player game, sends a one-shot wake-up, and Bob's open socket must not block storage cleanup.
     room2 = create(host, host_auth, capacity=2, scoringMode="individual")
     code2 = room2["code"]
     assert bob.post(f"{ROOT}/rooms/{code2}/join", headers=bob_auth, json={"name": "Ben"}).status_code == 200
     move(host, host_auth, host.get(f"{ROOT}/rooms/{code2}").json, "start")
     assert bob_sock.emit("handandfoot:subscribe", {"code": code2}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    bob_sock.get_received(NAMESPACE)
     assert move(bob, bob_auth, bob.get(f"{ROOT}/rooms/{code2}").json, "concede").status_code == 200
+    assert [e["name"] for e in bob_sock.get_received(NAMESPACE)] == ["handandfoot:updated"]
 
     with accounts_app.app_context():
         result = accounts_app.extensions["cleanup_storage"](now=time.time() + 10_000_000)
@@ -611,3 +623,205 @@ def test_resolve_identity_guest_transfer_emits_and_disconnects_outside_lock(acco
     monkeypatch.setattr(socketio.server, "disconnect", orig_disconnect)
     host_sock.disconnect(namespace=NAMESPACE)
     guest_sock.disconnect(namespace=NAMESPACE)
+
+
+def test_announce_emits_outside_lock_and_survives_closed_socket_across_paths(accounts_app, monkeypatch):
+    host, host_auth = client(accounts_app)
+    host.set_cookie("cards_session", "1")
+    host.get(ROOT + "/session")
+
+    bob, bob_auth = client(accounts_app)
+    bob.set_cookie("cards_session", "3")
+    bob.get(ROOT + "/session")
+
+    carol, carol_auth = client(accounts_app)
+
+    # Create a 4-player online table (Alice, Ben, Carol, + 1 bot) so tick() has bot work too.
+    lobby = create(host, host_auth, capacity=4, scoringMode="partnership")
+    code = lobby["code"]
+    assert bob.post(f"{ROOT}/rooms/{code}/join", headers=bob_auth, json={"name": "Ben"}).status_code == 200
+    assert carol.post(f"{ROOT}/rooms/{code}/join", headers=carol_auth, json={"name": "Carol"}).status_code == 200
+
+    # Also create a separate waiting lobby to exercise close_empty().
+    lobby2 = create(host, host_auth, capacity=2, scoringMode="individual")
+    code2 = lobby2["code"]
+    assert bob.post(f"{ROOT}/rooms/{code2}/join", headers=bob_auth, json={"name": "Ben"}).status_code == 200
+
+    host_sock = _connect_socket(accounts_app, host, host_auth)
+    bob_sock = _connect_socket(accounts_app, bob, bob_auth)
+    carol_sock = _connect_socket(accounts_app, carol, carol_auth)
+
+    assert host_sock.emit("handandfoot:subscribe", {"code": code}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    assert bob_sock.emit("handandfoot:subscribe", {"code": code}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    assert carol_sock.emit("handandfoot:subscribe", {"code": code}, namespace=NAMESPACE, callback=True) == {"ok": True}
+
+    started = move(host, host_auth, host.get(f"{ROOT}/rooms/{code}").json, "start")
+    assert started.status_code == 200
+    host_sock.get_received(NAMESPACE)
+    bob_sock.get_received(NAMESPACE)
+    carol_sock.get_received(NAMESPACE)
+
+    socketio = accounts_app.extensions["socketio"]
+    host_sid = socketio.server.manager.sid_from_eio_sid(host_sock.eio_sid, NAMESPACE)
+    assert host_sid is not None
+
+    orig_emit = socketio.emit
+    lock_states = []
+
+    def flaky_emit(event, *args, **kwargs):
+        if event == "handandfoot:updated":
+            lock_states.append(accounts_app.extensions["room_lock"]._is_owned())
+            if kwargs.get("to") == host_sid:
+                raise RuntimeError("Socket is closed")
+        return orig_emit(event, *args, **kwargs)
+
+    monkeypatch.setattr(socketio, "emit", flaky_emit)
+
+    def updated_events(sock):
+        return [e["args"][0] for e in sock.get_received(NAMESPACE) if e["name"] == "handandfoot:updated"]
+
+    # 1. HTTP command: host_sid fails, carol_sock still receives update, request returns 200.
+    assert move(host, host_auth, host.get(f"{ROOT}/rooms/{code}").json, "choose", pile=0).status_code == 200
+    assert any(ev["code"] == code for ev in updated_events(carol_sock))
+
+    # 2. socket_disconnect -> unsubscribe -> presence(away=True): runs outside lock, carol_sock still receives update.
+    bob_sock.disconnect(namespace=NAMESPACE)
+    assert any(ev["code"] == code for ev in updated_events(carol_sock))
+
+    # 3. subscribe -> presence(away=False): runs outside lock, carol_sock still receives update.
+    bob_sock = _connect_socket(accounts_app, bob, bob_auth)
+    assert bob_sock.emit("handandfoot:subscribe", {"code": code}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    assert any(ev["code"] == code for ev in updated_events(carol_sock))
+    bob_sock.get_received(NAMESPACE)
+
+    # 4. get_room (appearance change): runs outside lock, carol_sock still receives update.
+    accounts_app.extensions["accounts"].card_backs["1"] = "sunburst"
+    assert host.get(f"{ROOT}/rooms/{code}").status_code == 200
+    assert any(ev["code"] == code for ev in updated_events(carol_sock))
+
+    # 5. tick() (bot move): runs outside lock, carol_sock still receives update.
+    accounts_app.extensions["handandfoot_work"].add(code)
+    accounts_app.extensions["tick"]()
+    assert any(ev["code"] == code for ev in updated_events(carol_sock))
+
+    # 6. close_empty() (lobby disconnect timer): runs outside lock and survives closed host_sid.
+    host_sock2 = _connect_socket(accounts_app, host, host_auth)
+    bob_sock2 = _connect_socket(accounts_app, bob, bob_auth)
+    carol_sock2 = _connect_socket(accounts_app, carol, carol_auth)
+    host_sid2 = socketio.server.manager.sid_from_eio_sid(host_sock2.eio_sid, NAMESPACE)
+    assert host_sock2.emit("handandfoot:subscribe", {"code": code2}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    assert bob_sock2.emit("handandfoot:subscribe", {"code": code2}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    host_sock2.get_received(NAMESPACE)
+
+    scheduled_tasks = []
+    monkeypatch.setattr(socketio, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(socketio, "start_background_task", lambda fn, *a, **kw: scheduled_tasks.append((fn, a, kw)))
+
+    def flaky_emit_both(event, *args, **kwargs):
+        if event == "handandfoot:updated":
+            lock_states.append(accounts_app.extensions["room_lock"]._is_owned())
+            if kwargs.get("to") in (host_sid, host_sid2):
+                raise RuntimeError("Socket is closed")
+        return orig_emit(event, *args, **kwargs)
+
+    monkeypatch.setattr(socketio, "emit", flaky_emit_both)
+    # Subscribe a second healthy socket for host in code2 so we observe delivery while host_sid2 fails.
+    host_sock2_healthy = _connect_socket(accounts_app, host, host_auth)
+    assert host_sock2_healthy.emit("handandfoot:subscribe", {"code": code2}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    host_sock2_healthy.get_received(NAMESPACE)
+
+    bob_sock2.disconnect(namespace=NAMESPACE)
+    assert scheduled_tasks
+    host_sock2_healthy.get_received(NAMESPACE)
+    task_fn, task_args, task_kwargs = scheduled_tasks[-1]
+    task_fn(*task_args, **task_kwargs)
+    assert any(ev["code"] == code2 for ev in updated_events(host_sock2_healthy))
+
+    # 7. delete-user: host_sid fails, carol_sock still receives update, delete-user returns 200.
+    delete_res = host.post(
+        "/_internal/games/v1/handandfoot/delete-user",
+        headers={"X-Cards-Service": "accounts", "Authorization": "Bearer " + "callback-key-" * 4},
+        json={"user_id": 3, "request_id": uuid.uuid4().hex},
+    )
+    assert delete_res.status_code == 200
+    assert any(ev["code"] == code for ev in updated_events(carol_sock))
+
+    assert lock_states and all(owned is False for owned in lock_states)
+
+    host_sock.disconnect(namespace=NAMESPACE)
+    carol_sock.disconnect(namespace=NAMESPACE)
+    host_sock2.disconnect(namespace=NAMESPACE)
+    host_sock2_healthy.disconnect(namespace=NAMESPACE)
+    carol_sock2.disconnect(namespace=NAMESPACE)
+
+
+def test_resolve_identity_clears_subscriptions_lobby_departures_and_leaves_room(accounts_app, monkeypatch):
+    import time
+
+    # Case A: Guest creates lobby, subscribes, then signs in while disconnect() fails ->
+    # leave_room runs outside lock, subscriptions don't leak, and storage cleanup succeeds after close.
+    guest, guest_auth = client(accounts_app)
+    guest_lobby = create(guest, guest_auth)
+    code = guest_lobby["code"]
+
+    guest_sock = _connect_socket(accounts_app, guest, guest_auth)
+    assert guest_sock.emit("handandfoot:subscribe", {"code": code}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    guest_sock.get_received(NAMESPACE)
+
+    socketio = accounts_app.extensions["socketio"]
+    orig_leave = socketio.server.leave_room
+    orig_disconnect = socketio.server.disconnect
+    leave_calls = []
+
+    def track_leave(sid, room, namespace=None):
+        leave_calls.append((room, accounts_app.extensions["room_lock"]._is_owned()))
+        return orig_leave(sid, room, namespace=namespace)
+
+    def fail_disconnect(sid, namespace=None):
+        raise RuntimeError("Socket already closed")
+
+    monkeypatch.setattr(socketio.server, "leave_room", track_leave)
+    monkeypatch.setattr(socketio.server, "disconnect", fail_disconnect)
+
+    guest.set_cookie("cards_session", "3")
+    res = guest.get(ROOT + "/session")
+    assert res.status_code == 200
+    assert (code, False) in leave_calls
+    assert guest_sock.get_received(NAMESPACE) == []
+
+    # Ben leaves the transferred lobby so it closes, then storage cleanup must compact it
+    # even though the old guest socket never completed server.disconnect().
+    lobby_view = guest.get(f"{ROOT}/rooms/{code}").json
+    assert move(guest, guest_auth, lobby_view, "leave").status_code == 200
+    assert guest_sock.get_received(NAMESPACE) == []
+    with accounts_app.app_context():
+        result = accounts_app.extensions["cleanup_storage"](now=time.time() + 10_000_000)
+        assert result["rooms_compacted"] >= 1
+        assert db.session.get(Room, code).payload.get("_storage_pruned") is True
+
+    monkeypatch.setattr(socketio.server, "disconnect", orig_disconnect)
+    guest_sock.disconnect(namespace=NAMESPACE)
+
+    # Case B: Account Ben creates lobby, guest joins and subscribes, guest signs into Ben's account ->
+    # guest seat merges into existing account seat without scheduling a stale lobby_departures timer.
+    ben, ben_auth = client(accounts_app)
+    ben.set_cookie("cards_session", "3")
+    ben.get(ROOT + "/session")
+    merge_lobby = create(ben, ben_auth, capacity=2, scoringMode="individual")
+    merge_code = merge_lobby["code"]
+
+    guest2, guest2_auth = client(accounts_app)
+    assert guest2.post(f"{ROOT}/rooms/{merge_code}/join", headers=guest2_auth, json={"name": "Guest2"}).status_code == 200
+    guest2_sock = _connect_socket(accounts_app, guest2, guest2_auth)
+    assert guest2_sock.emit("handandfoot:subscribe", {"code": merge_code}, namespace=NAMESPACE, callback=True) == {"ok": True}
+    guest2_sock.get_received(NAMESPACE)
+
+    scheduled = []
+    monkeypatch.setattr(socketio, "start_background_task", lambda fn, *a, **kw: scheduled.append(fn))
+    leave_calls.clear()
+
+    guest2.set_cookie("cards_session", "3")
+    assert guest2.get(ROOT + "/session").status_code == 200
+    assert (merge_code, False) in leave_calls
+    assert not guest2_sock.is_connected(NAMESPACE)
+    assert scheduled == []

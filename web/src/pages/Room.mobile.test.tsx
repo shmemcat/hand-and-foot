@@ -657,3 +657,228 @@ it("hides the spectator box on mobile multiplayer tables", async () => {
   ).toBeTruthy();
   expect(screen.queryByRole("button", { name: /spectator/i })).toBeNull();
 });
+
+it("uses mobile red-three dimensions in Room and mobile-game.css", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const mobileCss = readFileSync(
+    resolve(__dirname, "../mobile-game.css"),
+    "utf8",
+  );
+  expect(mobileCss).toContain("--hf-closed-card-w: 40px;");
+  expect(mobileCss).toMatch(
+    /\.mobile-game\s+\.red-three-stack:not\(\.indexed-stack\)\s*\{[^}]*height:\s*56px;/,
+  );
+  expect(mobileCss).toMatch(
+    /\.mobile-game\s+\.red-three-stack:not\(\.indexed-stack\)\s+\.card\s*\{[^}]*width:\s*40px;[^}]*height:\s*56px;/,
+  );
+  expect(mobileCss).toMatch(
+    /\.mobile-game\s+\.red-three-empty-target\s*\{[^}]*width:\s*61px;[^}]*height:\s*86px;[^}]*font-size:\s*18px;/,
+  );
+
+  const red = (id: string) => ({
+    id,
+    rank: "3",
+    suit: "hearts" as const,
+    value: -300,
+    wild: false,
+    redThree: true,
+  });
+
+  // Open red-three stack on mobile matches MeldPile compact dimensions (86px / 17px).
+  const openTwo = mobileTableFixture(2);
+  openTwo.sides[0].melds = [];
+  openTwo.players[0].redThrees = [red("m-r1"), red("m-r2")];
+  vi.mocked(getRoom).mockResolvedValue(openTwo);
+  vi.mocked(command).mockResolvedValue(openTwo);
+  const first = await act(async () =>
+    render(
+      <MemoryRouter initialEntries={["/room/MOBILE-PREVIEW"]}>
+        <Shell>
+          <Routes>
+            <Route path="/room/:code" element={<Room />} />
+          </Routes>
+        </Shell>
+      </MemoryRouter>,
+    ),
+  );
+  const redGroup = screen.getByRole("group", { name: "Red threes" });
+  const layers = redGroup.querySelector<HTMLElement>(".meld-card-layers");
+  expect(layers?.style.getPropertyValue("--stack-height")).toBe(
+    "calc(86px + 1 * 17px)",
+  );
+  const layerEls = redGroup.querySelectorAll<HTMLElement>(".meld-card-layer");
+  expect(layerEls[1]?.style.top).toBe("calc(17px)");
+  first.unmount();
+
+  // Closed red-three stack on mobile uses --hf-closed-card-w and empty target renders when staging.
+  const closedThree = mobileTableFixture(2);
+  closedThree.sides[0].melds = [];
+  closedThree.players[0].redThrees = [red("m-c1"), red("m-c2"), red("m-c3")];
+  vi.mocked(getRoom).mockResolvedValue(closedThree);
+  vi.mocked(command).mockResolvedValue(closedThree);
+  await act(async () =>
+    render(
+      <MemoryRouter initialEntries={["/room/MOBILE-PREVIEW"]}>
+        <Shell>
+          <Routes>
+            <Route path="/room/:code" element={<Room />} />
+          </Routes>
+        </Shell>
+      </MemoryRouter>,
+    ),
+  );
+  const closedGroup = screen.getByRole("group", { name: "Red threes" });
+  const closedBtn = closedGroup.querySelector<HTMLButtonElement>(
+    "button.red-three-stack",
+  );
+  expect(closedBtn?.style.width).toBe(
+    "calc(var(--hf-closed-card-w, 62px) + 6px)",
+  );
+});
+
+it("counts and paginates mobile red threes with melds and focuses their page on red-three plays", async () => {
+  vi.useFakeTimers();
+  const red = (id: string) => ({
+    id,
+    rank: "3",
+    suit: "hearts" as const,
+    value: -300,
+    wild: false,
+    redThree: true,
+  });
+
+  // Only closed red threes -> heading reports 1 (never 0).
+  const redsOnly = mobileTableFixture(2);
+  redsOnly.sides[0].melds = [];
+  redsOnly.players[0].redThrees = [red("ro-1"), red("ro-2"), red("ro-3")];
+  vi.mocked(getRoom).mockResolvedValue(redsOnly);
+  vi.mocked(command).mockResolvedValue(redsOnly);
+  const first = await act(async () =>
+    render(
+      <MemoryRouter initialEntries={["/room/MOBILE-PREVIEW"]}>
+        <Shell>
+          <Routes>
+            <Route path="/room/:code" element={<Room />} />
+          </Routes>
+        </Shell>
+      </MemoryRouter>,
+    ),
+  );
+  expect(
+    document.querySelector(".mobile-pile-heading")?.textContent,
+  ).toContain("Completed books · 1");
+  first.unmount();
+
+  // 4 open melds + 1 open red three (5 open piles) and 4 closed books + 3 closed red threes
+  // tested separately; first check 4 open melds + 1 open red three.
+  const base = mobileTableFixture(2);
+  const fourOpen = base.sides[0].melds
+    .filter((meld) => !meld.complete)
+    .slice(0, 4);
+  const fourClosed = base.sides[0].melds
+    .filter((meld) => meld.complete)
+    .slice(0, 4);
+  const openPaged = structuredClone(base);
+  openPaged.sides[0].melds = [...fourOpen, ...fourClosed];
+  openPaged.players[0].redThrees = [red("op-r1")];
+  const redInHand = red("op-r2");
+  openPaged.hand = [redInHand, openPaged.hand[1]];
+
+  const afterPlay = structuredClone(openPaged);
+  afterPlay.revision += 1;
+  afterPlay.token = "red-paged-accepted";
+  afterPlay.hand = [openPaged.hand[1]];
+  afterPlay.players[0].redThrees = [red("op-r1"), redInHand];
+
+  vi.mocked(getRoom).mockResolvedValue(openPaged);
+  vi.mocked(command).mockResolvedValue(afterPlay);
+  const second = await act(async () =>
+    render(
+      <MemoryRouter initialEntries={["/room/MOBILE-PREVIEW"]}>
+        <Shell>
+          <Routes>
+            <Route path="/room/:code" element={<Room />} />
+          </Routes>
+        </Shell>
+      </MemoryRouter>,
+    ),
+  );
+  const headings = Array.from(
+    document.querySelectorAll(".mobile-pile-heading"),
+  );
+  expect(headings[0]?.textContent).toContain("Open piles · 5");
+  const openGroup = screen.getByRole("group", { name: "Open piles" });
+  expect(
+    within(openGroup).getAllByRole("group", {
+      name: /^(Clean|Dirty|Straight) /,
+    }),
+  ).toHaveLength(3);
+  expect(openGroup.querySelector(".red-three-pile")).toBeNull();
+
+  // Page 2 shows the 4th meld + the red-three pile.
+  fireEvent.click(screen.getByRole("button", { name: "Next open piles" }));
+  expect(
+    within(openGroup).getAllByRole("group", {
+      name: /^(Clean|Dirty|Straight) /,
+    }),
+  ).toHaveLength(1);
+  expect(openGroup.querySelector(".red-three-pile")).toBeTruthy();
+
+  // Go back to Page 1, then play a red three: motionTarget === "reds" switches to Page 2.
+  fireEvent.click(screen.getByRole("button", { name: "Previous open piles" }));
+  expect(openGroup.querySelector(".red-three-pile")).toBeNull();
+  expand();
+  fireEvent.click(
+    screen.getByRole("button", { name: "3 of hearts, red three" }),
+  );
+  const targets = screen.getByRole("group", {
+    name: "Add selected cards to a pile",
+  });
+  fireEvent.click(within(targets).getByRole("button", { name: /Red threes/ }));
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "Play draft" })),
+  );
+  expect(
+    document.querySelector('.mobile-play-flight-layer[data-kind="red"]'),
+  ).toBeTruthy();
+  expect(openGroup.querySelector(".red-three-pile")).toBeTruthy();
+  await act(async () => vi.advanceTimersByTime(MOBILE_PLAY_MS));
+  expect(openGroup.querySelector(".red-three-pile")).toBeTruthy();
+  second.unmount();
+
+  // 4 completed books + 3 closed red threes -> heading says 5; Page 1 has 4 books, Page 2 has only red threes.
+  const closedPaged = structuredClone(base);
+  closedPaged.sides[0].melds = [...fourClosed];
+  closedPaged.players[0].redThrees = [red("cp-1"), red("cp-2"), red("cp-3")];
+  vi.mocked(getRoom).mockResolvedValue(closedPaged);
+  vi.mocked(command).mockResolvedValue(closedPaged);
+  await act(async () =>
+    render(
+      <MemoryRouter initialEntries={["/room/MOBILE-PREVIEW"]}>
+        <Shell>
+          <Routes>
+            <Route path="/room/:code" element={<Room />} />
+          </Routes>
+        </Shell>
+      </MemoryRouter>,
+    ),
+  );
+  expect(
+    document.querySelector(".mobile-pile-heading")?.textContent,
+  ).toContain("Completed books · 5");
+  const booksGroup = screen.getByRole("group", { name: "Completed books" });
+  expect(
+    within(booksGroup).getAllByRole("group", {
+      name: /^(Clean|Dirty|Straight) /,
+    }),
+  ).toHaveLength(4);
+  expect(booksGroup.querySelector(".red-three-pile")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Next completed books" }));
+  expect(
+    within(booksGroup).queryAllByRole("group", {
+      name: /^(Clean|Dirty|Straight) /,
+    }),
+  ).toHaveLength(0);
+  expect(booksGroup.querySelector(".red-three-pile")).toBeTruthy();
+});

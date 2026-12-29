@@ -324,6 +324,7 @@ def create_app(config=None):
         previous = session.get("account_owner")
         current = f"account:{user.id}" if user else None
         rooms_to_announce = []
+        rooms_to_leave = []
         deliveries = []
         sids_to_disconnect = []
         with lock:
@@ -365,11 +366,21 @@ def create_app(config=None):
                             spectator_profiles.pop(sid, None)
                             if watched:
                                 affected_watched.add(watched)
+                                rooms_to_leave.append((watched, sid))
+                            prev_sub = subscriptions.pop(sid, None)
+                            if prev_sub:
+                                lobby_departures.pop(prev_sub, None)
+                                rooms_to_leave.append((prev_sub[0], sid))
                             sids_to_disconnect.append(sid)
                 for watched in affected_watched:
                     deliveries.extend(spectator_deliveries(watched))
             if previous != current:
                 session["account_owner"] = current
+        for room_code, sid in rooms_to_leave:
+            try:
+                leave_room(room_code, sid=sid, namespace=NAMESPACE)
+            except Exception:
+                app.logger.debug("Room leave skipped for %s", sid, exc_info=True)
         for room_code, revision in rooms_to_announce:
             announce(room_code, revision)
         emit_spectator_deliveries(deliveries)
@@ -572,7 +583,17 @@ def create_app(config=None):
         db.session.commit()
 
     def announce(code, revision):
-        socketio.emit("handandfoot:updated", {"code": code, "revision": revision}, to=code, namespace=NAMESPACE)
+        try:
+            sids = [sid for sid, _ in socketio.server.manager.get_participants(NAMESPACE, code)]
+        except Exception:
+            app.logger.debug("Room participant snapshot skipped for %s", code, exc_info=True)
+            return
+        payload = {"code": code, "revision": revision}
+        for sid in sids:
+            try:
+                socketio.emit("handandfoot:updated", payload, to=sid, namespace=NAMESPACE)
+            except Exception:
+                app.logger.debug("Room update skipped for %s", sid, exc_info=True)
 
     def spectator_deliveries(code, data=None):
         if data is None:
@@ -819,6 +840,7 @@ def create_app(config=None):
 
     @app.get(ROOT + "/rooms/<code>")
     def get_room(code):
+        updated_revision = None
         with lock:
             row = room_for(code)
             payload = row.payload
@@ -849,9 +871,13 @@ def create_app(config=None):
                     current_player.update(away=False, bot=False)
                 save(row, data, changed=appearance_changed)
                 if appearance_changed:
-                    announce(code, data["revision"])
-                return jsonify(projection(data, key))
-            return jsonify(projection(payload, key))
+                    updated_revision = data["revision"]
+                result = projection(data, key)
+            else:
+                result = projection(payload, key)
+        if updated_revision is not None:
+            announce(code, updated_revision)
+        return jsonify(result)
 
     @app.post(ROOT + "/rooms/<code>/commands")
     def command(code):
@@ -998,12 +1024,12 @@ def create_app(config=None):
             except Exception:
                 app.logger.debug("Room leave skipped for %s", sid, exc_info=True)
         announce(code, data["revision"])
-        if action == "remove_player":
+        if action in ("remove_player", "concede"):
             for sid in departed_sids:
                 try:
                     socketio.emit("handandfoot:updated", {"code": code, "revision": data["revision"]}, to=sid, namespace=NAMESPACE)
                 except Exception:
-                    app.logger.debug("Removal update skipped for %s", sid, exc_info=True)
+                    app.logger.debug("Departure update skipped for %s", sid, exc_info=True)
         return jsonify(result)
 
     @app.get(ROOT + "/scores")
@@ -1093,20 +1119,23 @@ def create_app(config=None):
             active_sockets.discard(request.sid)
             socket_actors.pop(request.sid, None)
             socket_limits.pop(request.sid, None)
-            watched = unsubscribe(request.sid)
+            watched, update = unsubscribe(request.sid)
             deliveries = spectator_deliveries(watched) if watched else []
+        if update is not None:
+            announce(*update)
         emit_spectator_deliveries(deliveries)
 
     def presence(code, pid, away):
         row = db.session.get(Room, code)
         if not row or row.payload["status"] == "closed":
-            return
+            return None
         data = copy.deepcopy(row.payload)
         player = next((p for p in players(data) if p["id"] == pid and p.get("key") and not p["bot"]), None)
         if player and player.get("away", False) != away:
             player["away"] = away
             save(row, data)
-            announce(code, data["revision"])
+            return (code, data["revision"])
+        return None
 
     def unsubscribe(sid):
         watched = spectator_rooms.pop(sid, None)
@@ -1114,12 +1143,13 @@ def create_app(config=None):
         if watched:
             leave_room(watched, sid=sid, namespace=NAMESPACE)
         previous = subscriptions.pop(sid, None)
+        update = None
         if previous:
             leave_room(previous[0], sid=sid, namespace=NAMESPACE)
             if previous not in subscriptions.values():
-                presence(*previous, away=True)
+                update = presence(*previous, away=True)
                 schedule_lobby_disconnect(*previous)
-        return watched
+        return watched, update
 
     def schedule_lobby_disconnect(code, pid):
         row = db.session.get(Room, code)
@@ -1135,29 +1165,33 @@ def create_app(config=None):
             empty_lobbies[code] = marker
         def close_empty():
             socketio.sleep(LOBBY_RECONNECT_SECONDS)
-            with app.app_context(), lock:
-                if lobby_departures.get(membership) is not marker:
-                    return
-                lobby_departures.pop(membership, None)
-                last_departure = empty_lobbies.get(code) is marker
-                if last_departure:
-                    empty_lobbies.pop(code, None)
-                current = db.session.get(Room, code)
-                if not current or current.payload["status"] == "closed" or membership in subscriptions.values():
-                    return
-                data = copy.deepcopy(current.payload)
-                if data.get("game") and data["game"]["phase"] != "finished":
-                    return
-                if last_departure and not any(value[0] == code for value in subscriptions.values()):
-                    data.update(status="closed", closedReason="empty")
-                    save(current, data)
-                    announce(code, data["revision"])
-                    return
-                player = next((p for p in players(data) if p["id"] == pid and p.get("key") and not p["bot"]), None)
-                if player:
-                    depart(data, player, "disconnected")
-                    save(current, data)
-                    announce(code, data["revision"])
+            update = None
+            with app.app_context():
+                with lock:
+                    if lobby_departures.get(membership) is not marker:
+                        return
+                    lobby_departures.pop(membership, None)
+                    last_departure = empty_lobbies.get(code) is marker
+                    if last_departure:
+                        empty_lobbies.pop(code, None)
+                    current = db.session.get(Room, code)
+                    if not current or current.payload["status"] == "closed" or membership in subscriptions.values():
+                        return
+                    data = copy.deepcopy(current.payload)
+                    if data.get("game") and data["game"]["phase"] != "finished":
+                        return
+                    if last_departure and not any(value[0] == code for value in subscriptions.values()):
+                        data.update(status="closed", closedReason="empty")
+                        save(current, data)
+                        update = (code, data["revision"])
+                    else:
+                        player = next((p for p in players(data) if p["id"] == pid and p.get("key") and not p["bot"]), None)
+                        if player:
+                            depart(data, player, "disconnected")
+                            save(current, data)
+                            update = (code, data["revision"])
+                if update is not None:
+                    announce(*update)
         socketio.start_background_task(close_empty)
 
     @socketio.on("handandfoot:subscribe", namespace=NAMESPACE)
@@ -1172,10 +1206,13 @@ def create_app(config=None):
                 return {"error": "Choose a table."}
             user = getattr(g, "handandfoot_user", None)
             deliveries = []
+            updates = []
             with lock:
                 row = room_for(values["code"])
                 if can_spectate(row.payload, actor()):
-                    previous_watched = unsubscribe(request.sid)
+                    previous_watched, update = unsubscribe(request.sid)
+                    if update is not None:
+                        updates.append(update)
                     spectator_rooms[request.sid] = row.code
                     if user is not None:
                         spectator_profiles[request.sid] = {
@@ -1202,16 +1239,22 @@ def create_app(config=None):
                     subscription = (row.code, player["id"])
                     previous = subscriptions.get(request.sid)
                     if previous and previous != subscription:
-                        previous_watched = unsubscribe(request.sid)
+                        previous_watched, update = unsubscribe(request.sid)
+                        if update is not None:
+                            updates.append(update)
                         if previous_watched and previous_watched != watched:
                             deliveries.extend(spectator_deliveries(previous_watched))
                     subscriptions[request.sid] = subscription
                     empty_lobbies.pop(row.code, None)
                     lobby_departures.pop(subscription, None)
                     join_room(row.code)
-                    presence(*subscription, away=False)
+                    update = presence(*subscription, away=False)
+                    if update is not None:
+                        updates.append(update)
                     if watched:
                         deliveries.extend(spectator_deliveries(watched, row.payload if watched == row.code else None))
+            for room_code, revision in updates:
+                announce(room_code, revision)
             emit_spectator_deliveries(deliveries)
             return {"ok": True}
         except (PermissionError, LookupError, AccountsUnavailable):
@@ -1220,6 +1263,7 @@ def create_app(config=None):
     def tick():
         with app.app_context():
             now = time.time()
+            updates = []
             with lock:
                 db.session.expire_all()
                 if time.monotonic() >= next_storage_cleanup[0]:
@@ -1263,7 +1307,9 @@ def create_app(config=None):
                         changed = True
                     if changed:
                         save(row, data)
-                        announce(row.code, data["revision"])
+                        updates.append((row.code, data["revision"]))
+            for room_code, revision in updates:
+                announce(room_code, revision)
     app.extensions["tick"] = tick
 
     def worker():
