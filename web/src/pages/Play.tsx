@@ -77,19 +77,17 @@ function SessionStatus({
 }: {
   active: ReturnType<typeof useActiveTable>;
 }) {
-  if (active.table || active.checking) return null;
-  if (active.error)
-    return (
-      <div className="session-status">
-        <p className="error" role="alert">
-          {active.error}
-        </p>
-        <button className="text-button" onClick={active.retry}>
-          Try again
-        </button>
-      </div>
-    );
-  return null;
+  if (active.checking || !active.error) return null;
+  return (
+    <div className="session-status">
+      <p className="error" role="alert">
+        {active.error}
+      </p>
+      <button type="button" className="text-button" onClick={active.retry}>
+        Try again
+      </button>
+    </div>
+  );
 }
 
 export function CreateGame() {

@@ -704,7 +704,7 @@ def test_announce_emits_outside_lock_and_survives_closed_socket_across_paths(acc
     accounts_app.extensions["tick"]()
     assert any(ev["code"] == code for ev in updated_events(carol_sock))
 
-    # 6. close_empty() (lobby disconnect timer): runs outside lock and survives closed host_sid.
+    # 6. process_lobby_departures() (lobby disconnect sweep): runs outside lock, spawns 0 threads, and survives closed host_sid.
     host_sock2 = _connect_socket(accounts_app, host, host_auth)
     bob_sock2 = _connect_socket(accounts_app, bob, bob_auth)
     carol_sock2 = _connect_socket(accounts_app, carol, carol_auth)
@@ -714,7 +714,6 @@ def test_announce_emits_outside_lock_and_survives_closed_socket_across_paths(acc
     host_sock2.get_received(NAMESPACE)
 
     scheduled_tasks = []
-    monkeypatch.setattr(socketio, "sleep", lambda _seconds: None)
     monkeypatch.setattr(socketio, "start_background_task", lambda fn, *a, **kw: scheduled_tasks.append((fn, a, kw)))
 
     def flaky_emit_both(event, *args, **kwargs):
@@ -730,11 +729,11 @@ def test_announce_emits_outside_lock_and_survives_closed_socket_across_paths(acc
     assert host_sock2_healthy.emit("handandfoot:subscribe", {"code": code2}, namespace=NAMESPACE, callback=True) == {"ok": True}
     host_sock2_healthy.get_received(NAMESPACE)
 
+    import time as _time
     bob_sock2.disconnect(namespace=NAMESPACE)
-    assert scheduled_tasks
+    assert scheduled_tasks == []
     host_sock2_healthy.get_received(NAMESPACE)
-    task_fn, task_args, task_kwargs = scheduled_tasks[-1]
-    task_fn(*task_args, **task_kwargs)
+    accounts_app.extensions["process_lobby_departures"](now=_time.monotonic() + 200)
     assert any(ev["code"] == code2 for ev in updated_events(host_sock2_healthy))
 
     # 7. delete-user: host_sid fails, carol_sock still receives update, delete-user returns 200.

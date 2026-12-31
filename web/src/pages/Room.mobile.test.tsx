@@ -882,3 +882,98 @@ it("counts and paginates mobile red threes with melds and focuses their page on 
   ).toHaveLength(0);
   expect(booksGroup.querySelector(".red-three-pile")).toBeTruthy();
 });
+
+it("keeps completed books in descending rank order across mobile pages like open piles", async () => {
+  await open();
+  const labelsIn = (group: HTMLElement) =>
+    within(group)
+      .getAllByRole("group", { name: /^(Clean|Dirty|Straight) / })
+      .map((node) => node.getAttribute("aria-label"));
+
+  const books = screen.getByRole("group", { name: "Completed books" });
+  // Fixture provides closed books in unsorted rank order: A, 7, K, Q, J, 10, 9, 8.
+  expect(labelsIn(books)).toEqual([
+    "Clean A’s",
+    "Clean K’s",
+    "Clean Q’s",
+    "Dirty J’s",
+  ]);
+  fireEvent.click(screen.getByRole("button", { name: "Next completed books" }));
+  expect(labelsIn(books)).toEqual([
+    "Clean 10’s",
+    "Clean 9’s",
+    "Dirty 8’s",
+    "Dirty 7’s",
+  ]);
+});
+
+it("keeps mobile spectators inside .mobile-game and .mobile-hand-drawer during phase scoring (#750-1)", async () => {
+  const snapshot = mobileTableFixture(11);
+  snapshot.playMode = "online";
+  snapshot.spectating = true;
+  snapshot.viewerId = "";
+  snapshot.phase = "scoring";
+  snapshot.scoring = null;
+  snapshot.hand = [];
+  snapshot.footTop = null;
+  snapshot.message = "Settling round scores…";
+  snapshot.players[0].footTop = {
+    id: "spec-foot-top",
+    rank: "Q",
+    suit: "hearts",
+    value: 10,
+    wild: false,
+    redThree: false,
+  };
+  vi.mocked(getRoom).mockResolvedValue(snapshot);
+  vi.mocked(command).mockResolvedValue(snapshot);
+  await act(async () =>
+    render(
+      <MemoryRouter initialEntries={["/room/MOBILE-PREVIEW"]}>
+        <Shell>
+          <Routes>
+            <Route path="/room/:code" element={<Room />} />
+          </Routes>
+        </Shell>
+      </MemoryRouter>,
+    ),
+  );
+
+  expect(document.querySelector(".game-page.mobile-game")).toBeTruthy();
+  expect(document.querySelector(".mobile-hand-drawer")).toBeTruthy();
+  expect(
+    document.querySelectorAll(".mobile-pile-heading").length,
+  ).toBeGreaterThanOrEqual(2);
+  expect(
+    within(screen.getByRole("group", { name: "Open piles" })).getAllByRole(
+      "group",
+      { name: /^(Clean|Dirty|Straight) / },
+    ),
+  ).toHaveLength(3);
+  const followControl = screen.getByRole<HTMLInputElement>("checkbox", {
+    name: "Follow turn",
+  });
+  expect(followControl.closest(".round-controls")).toBeTruthy();
+  expect(screen.getAllByRole("checkbox", { name: "Follow turn" })).toHaveLength(
+    1,
+  );
+  expect(
+    document.querySelectorAll('.board-player[aria-pressed="true"]'),
+  ).toHaveLength(1);
+
+  // Expanding the mobile drawer renders the viewed player's foot preview inside .hand-heading.
+  fireEvent.click(
+    screen.getByRole("button", { name: /you’s hand.*open hand/i }),
+  );
+  const drawer = document.querySelector<HTMLElement>(".mobile-hand-drawer")!;
+  expect(drawer.dataset.expanded).toBe("true");
+  const foot = within(drawer).getByRole("group", {
+    name: "You’s foot, 11 cards",
+  });
+  expect(foot.closest(".hand-heading")).toBeTruthy();
+  fireEvent.focus(foot);
+  expect(foot.dataset.previewOpen).toBe("true");
+  expect(within(drawer).getByRole("tooltip").textContent).toContain(
+    "Q of hearts",
+  );
+});

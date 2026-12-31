@@ -856,6 +856,7 @@ it.each([false, true])(
       token: "waiting-for-foot-and-board",
       actorId: before.viewerId,
       phase: "draw",
+      message: `${before.players[0].name}’s turn. Draw from the stack or play the top discard.`,
       players: before.players.map((player, index) =>
         index === 1
           ? { ...player, inFoot: true, footCount: 0, handCount: 11 }
@@ -906,6 +907,9 @@ it.each([false, true])(
     expect(document.querySelector(".foot-pickup-notice")).toBeTruthy();
     await advance(footGatherDuration(11));
     expect(screen.getByRole("region", { name: "Your board" })).toBeTruthy();
+    expect(document.querySelector(".turn-message")?.textContent).toBe(
+      "Your turn. Draw 2 cards, or play the top discard.",
+    );
     let finish!: () => void;
     const finished = new Promise<Animation>((resolve) => {
       finish = () => resolve({} as Animation);
@@ -920,12 +924,18 @@ it.each([false, true])(
     expect(discard.getAttribute("aria-pressed")).toBe("false");
     expect(deck.disabled).toBe(true);
     expect(discard.disabled).toBe(true);
+    expect(document.querySelector(".turn-message")?.textContent).toBe(
+      "Your turn. Draw 2 cards, or play the top discard.",
+    );
     await act(async () => finish());
     expect(command).toHaveBeenCalledExactlyOnceWith(after, "turn_ready", {
       presentationId: "foot-pickup",
     });
     expect(deck.disabled).toBe(false);
     expect(discard.disabled).toBe(false);
+    expect(document.querySelector(".turn-message")?.textContent).toBe(
+      "Your turn. Draw 2 cards, or play the top discard.",
+    );
     await refresh({ ...ready, revision: 3 });
     await advance(BOARD_TRANSITION_MS);
     expect(command).toHaveBeenCalledOnce();
@@ -1080,3 +1090,49 @@ it.each(
     expect(region.querySelector('[data-concealed-hidden="true"]')).toBeNull();
   },
 );
+
+it("keeps 'Picking up your foot…' visible under reduced motion while tableMotion blocks after a same-turn meld into foot", async () => {
+  vi.mocked(window.matchMedia).mockImplementation(
+    (query) =>
+      ({
+        matches:
+          query === "(prefers-reduced-motion: reduce)" ||
+          query === "(min-width: 769px)",
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }) as unknown as MediaQueryList,
+  );
+  const [before, rawAfter] = pair("play");
+  const after: Snapshot = {
+    ...rawAfter,
+    tableEvents: [
+      {
+        id: "foot-pickup-reduced",
+        kind: "foot",
+        playerId: before.viewerId,
+        count: 11,
+        card: null,
+        faceDown: false,
+      },
+    ],
+  };
+  vi.mocked(command).mockResolvedValue(after);
+  await show(before);
+  await enter("play");
+
+  // Under reduced motion, useFootMotion is disabled and useTableMotion holds
+  // the foot pickup beat with "Picking up your foot…" while controls are blocked.
+  expect(document.querySelector(".turn-message")?.textContent).toBe(
+    "Picking up your foot…",
+  );
+  expect(
+    hand()
+      .getAllByRole("button", { name: / of / })
+      .every((button) => (button as HTMLButtonElement).disabled),
+  ).toBe(true);
+
+  await advance(footGatherDuration(11));
+  expect(document.querySelector(".turn-message")?.textContent).toBe(
+    "Your turn. Build your melds, then discard to finish.",
+  );
+});

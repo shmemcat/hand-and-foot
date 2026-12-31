@@ -615,9 +615,13 @@ export function useTableMotion(
           message: holding
             ? presented.message
             : event.kind === "foot"
-              ? `${presented.players.find((player) => player.id === event.playerId)?.name ?? "Player"} picked up their foot!`
+              ? event.playerId === presented.viewerId
+                ? "Picking up your foot…"
+                : `${presented.players.find((player) => player.id === event.playerId)?.name ?? "Player"} picked up their foot!`
               : event.kind === "discard"
-                ? `${presented.players.find((player) => player.id === event.playerId)?.name ?? "Player"} is discarding…`
+                ? event.playerId === presented.viewerId
+                  ? "Discarding…"
+                  : `${presented.players.find((player) => player.id === event.playerId)?.name ?? "Player"} is discarding…`
                 : before.message,
           ...(!holding && !settled
             ? {

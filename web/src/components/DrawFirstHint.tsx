@@ -4,11 +4,15 @@ export function DrawFirstHint({
   blocked,
   label,
   hint = "Draw your second card from the deck first.",
+  align = "end",
+  placement = "above",
   children,
 }: {
   blocked: boolean;
   label: string;
   hint?: string;
+  align?: "start" | "center" | "end";
+  placement?: "above" | "below";
   children: ReactNode;
 }) {
   const id = useId();
@@ -41,6 +45,8 @@ export function DrawFirstHint({
       {blocked && (
         <span
           className="draw-first-tooltip"
+          data-align={align}
+          data-placement={placement}
           role="tooltip"
           id={id}
           hidden={!open}

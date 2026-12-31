@@ -8,7 +8,7 @@ def players(data):
 
 def depart(data, player, reason="left"):
     game = data.get("game")
-    playing = game and game["phase"] != "finished"
+    playing = bool(game and game["phase"] != "finished" and data["status"] != "closed")
     if playing and reason == "left" and data["playMode"] == "online":
         raise ValueError("Concede to give up your seat during a game. Leaving the page saves your seat.")
     key = player.get("key")

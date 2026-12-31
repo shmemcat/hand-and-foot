@@ -77,7 +77,7 @@
 }
 .round-record-eyebrow {
   margin: 0 0 7px;
-  color: var(--secondary);
+  color: var(--secondary-text);
   font-size: 12px;
   font-weight: 650;
   letter-spacing: 1.4px;
@@ -141,7 +141,7 @@
 .round-record-name > svg {
   width: 13px;
   flex-shrink: 0;
-  color: var(--secondary);
+  color: var(--secondary-text);
 }
 .round-record-score {
   flex-shrink: 0;
@@ -152,7 +152,7 @@
   font-variant-numeric: tabular-nums;
 }
 .round-record-score[data-negative="true"] {
-  color: var(--secondary);
+  color: var(--secondary-text);
 }
 .round-record-breakdown {
   margin: 0;
@@ -189,7 +189,7 @@
   padding: 0;
   border: 0;
   background: transparent;
-  color: var(--secondary);
+  color: var(--secondary-text);
   font:
     32px Georgia,
     serif;

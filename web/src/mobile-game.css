@@ -39,9 +39,11 @@
     overflow-y: auto;
     overscroll-behavior: contain;
     padding-bottom: 12px;
-    margin-bottom: var(--hand-drawer-height, 184px);
     scrollbar-width: thin;
     scrollbar-color: var(--emblem) transparent;
+  }
+  .site-frame.table-frame:has(.mobile-hand-drawer) > main {
+    margin-bottom: var(--hand-drawer-height, 184px);
   }
   .mobile-game .game-header {
     grid-template-columns: auto minmax(0, 1fr) auto;
@@ -91,6 +93,12 @@
   .mobile-game .game-header .draw-pile {
     gap: 12px;
     font-size: 11px;
+  }
+  .mobile-game .game-header .draw-first-tooltip[data-placement="below"] {
+    left: 50%;
+    right: auto;
+    max-width: min(260px, calc(100vw - 48px));
+    transform: translateX(-62%);
   }
   .mobile-game .game-menu-controls {
     flex-direction: column-reverse;
@@ -545,7 +553,17 @@
   .mobile-hand-drawer .foot-preview {
     left: auto;
     right: 0;
-    transform: none;
+    bottom: calc(100% + 8px);
+    z-index: 25;
+    transform: translateY(6px);
+  }
+  .mobile-hand-drawer .hand-heading .foot-preview {
+    top: calc(100% + 8px);
+    bottom: auto;
+    transform: translateY(-6px);
+  }
+  .mobile-hand-drawer .foot-status[data-preview-open="true"] .foot-preview {
+    transform: translateY(0);
   }
   .mobile-game .hand-scroll .card.selected {
     transform: translateY(-4px);

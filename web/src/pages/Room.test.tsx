@@ -4605,6 +4605,59 @@ it("preserves fresher spectator socket updates across in-flight commands, turn_r
   ).toBe("3");
 });
 
+it("shows 'Your turn' immediately during a pending turn handoff instead of flashing the player's username", async () => {
+  const initial = fixture();
+  initial.players[0].name = "shmemcat";
+  initial.actorId = initial.viewerId;
+  initial.phase = "draw";
+  initial.message =
+    "shmemcat’s turn. Draw from the stack or play the top discard.";
+  initial.turnPresentation = { id: "tp-turn", ready: [], complete: false };
+
+  let resolveTurnReady!: (snap: Snapshot) => void;
+  vi.mocked(command).mockImplementationOnce(
+    () =>
+      new Promise<Snapshot>((resolve) => {
+        resolveTurnReady = resolve;
+      }),
+  );
+  vi.mocked(getRoom).mockResolvedValue(initial);
+  openRoom();
+
+  const draw = (await screen.findByRole("button", {
+    name: "Draw 2 cards from the stack",
+  })) as HTMLButtonElement;
+  expect(draw.disabled).toBe(true);
+  expect(document.querySelector(".turn-message")?.textContent).toBe(
+    "Your turn. Draw 2 cards, or play the top discard.",
+  );
+
+  await waitFor(() =>
+    expect(command).toHaveBeenCalledWith(initial, "turn_ready", {
+      presentationId: "tp-turn",
+    }),
+  );
+  expect(document.querySelector(".turn-message")?.textContent).toBe(
+    "Your turn. Draw 2 cards, or play the top discard.",
+  );
+
+  await act(async () => {
+    resolveTurnReady({
+      ...initial,
+      revision: initial.revision + 1,
+      turnPresentation: {
+        id: "tp-turn",
+        ready: [initial.viewerId],
+        complete: true,
+      },
+    });
+  });
+  expect(draw.disabled).toBe(false);
+  expect(document.querySelector(".turn-message")?.textContent).toBe(
+    "Your turn. Draw 2 cards, or play the top discard.",
+  );
+});
+
 it("uses compact desktop CSS variables for open and closed red-three stacks", async () => {
   const red = (id: string) => ({
     id,
@@ -4755,4 +4808,186 @@ it("re-runs refresh when handandfoot:updated arrives while a refresh is in fligh
   expect(screen.getByText("The host removed you from this lobby.")).toBeTruthy();
   expect(disconnect).toHaveBeenCalledTimes(1);
   expect(getRoom).toHaveBeenCalledTimes(5);
+});
+
+it("orders completed books in descending rank order like open piles and inserts newly closed books into rank order", async () => {
+  const initial = fixture();
+  initial.phase = "play";
+  initial.sides[0].opened = true;
+  const makeCard = (id: string, rank: string, suit = "hearts") => ({
+    id,
+    rank,
+    suit,
+    value: rank === "A" || rank === "2" ? 20 : ["4", "5", "6", "7", "8"].includes(rank) ? 5 : 10,
+    wild: rank === "2",
+    redThree: false,
+  });
+  const makeMeld = (id: string, rank: string, complete: boolean, dirty = false) => ({
+    id,
+    creator: "you",
+    kind: "set" as const,
+    rank,
+    complete,
+    dirty,
+    bonus: complete ? (dirty ? 300 : 500) : 0,
+    cards: Array.from({ length: complete ? 7 : 6 }, (_, index) =>
+      makeCard(`${id}-${index}`, rank, dirty && index === 6 ? "spades" : "hearts"),
+    ),
+  });
+  // Intentionally unsorted creation order for both open piles and closed books.
+  initial.sides[0].melds = [
+    makeMeld("closed-4", "4", true),
+    makeMeld("open-5", "5", false),
+    makeMeld("closed-q", "Q", true),
+    makeMeld("closed-2", "2", true),
+    makeMeld("open-a", "A", false),
+    makeMeld("closed-9", "9", true),
+    makeMeld("open-k", "K", false),
+    makeMeld("closed-a", "A", true),
+  ];
+  initial.hand = [makeCard("hand-k", "K", "clubs"), makeCard("hand-8", "8", "clubs")];
+
+  const afterClose = structuredClone(initial);
+  afterClose.revision += 1;
+  afterClose.token = "after-close-k";
+  afterClose.hand = [makeCard("hand-8", "8", "clubs")];
+  const closedK = afterClose.sides[0].melds.find((meld) => meld.id === "open-k")!;
+  closedK.cards.push(makeCard("hand-k", "K", "clubs"));
+  closedK.complete = true;
+  closedK.bonus = 500;
+
+  vi.mocked(getRoom).mockResolvedValue(initial);
+  vi.mocked(command).mockResolvedValue(afterClose);
+  openRoom();
+
+  const idsIn = (group: HTMLElement) =>
+    [...group.querySelectorAll<HTMLElement>(".meld-pile")].map(
+      (node) => node.dataset.meldId,
+    );
+
+  const closedGroup = await screen.findByRole("group", { name: "Completed books" });
+  const openGroup = screen.getByRole("group", { name: "Open piles" });
+  expect(idsIn(closedGroup)).toEqual([
+    "closed-a",
+    "closed-q",
+    "closed-9",
+    "closed-4",
+    "closed-2",
+  ]);
+  expect(idsIn(openGroup)).toEqual(["open-a", "open-k", "open-5"]);
+
+  // Completing the open K pile inserts it between A and Q in Completed books.
+  fireEvent.click(
+    within(screen.getByRole("region", { name: "Your private hand" })).getByRole(
+      "button",
+      { name: "K of clubs" },
+    ),
+  );
+  fireEvent.click(
+    within(openGroup).getByRole("button", { name: "Add selected cards to K’s" }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Play draft" }));
+
+  await waitFor(() =>
+    expect(idsIn(screen.getByRole("group", { name: "Completed books" }))).toEqual([
+      "closed-a",
+      "open-k",
+      "closed-q",
+      "closed-9",
+      "closed-4",
+      "closed-2",
+    ]),
+  );
+  expect(idsIn(screen.getByRole("group", { name: "Open piles" }))).toEqual([
+    "open-a",
+    "open-5",
+  ]);
+});
+
+it("aligns DrawFirstHint tooltips so neither Discard pile nor Stage meld clips off-screen", async () => {
+  const pending = fixture();
+  pending.phase = "play";
+  pending.pickupDrawPending = true;
+  vi.mocked(getRoom).mockResolvedValue(pending);
+  openRoom();
+
+  const discardControl = await screen.findByRole("group", {
+    name: "Discard pile",
+  });
+  const stageControl = screen.getByRole("group", { name: "Stage meld" });
+  const discardActionControl = screen.getByRole("group", { name: "Discard" });
+
+  const discardTooltip = discardControl.querySelector<HTMLElement>(
+    ".draw-first-tooltip",
+  );
+  const stageTooltip = stageControl.querySelector<HTMLElement>(
+    ".draw-first-tooltip",
+  );
+  const discardActionTooltip = discardActionControl.querySelector<HTMLElement>(
+    ".draw-first-tooltip",
+  );
+
+  expect(discardTooltip?.dataset.align).toBe("start");
+  expect(discardTooltip?.dataset.placement).toBe("below");
+  expect(stageTooltip?.dataset.align).toBe("start");
+  expect(stageTooltip?.dataset.placement).toBe("above");
+  expect(discardActionTooltip?.dataset.align).toBe("end");
+  expect(discardActionTooltip?.dataset.placement).toBe("above");
+});
+
+it("does not trap Tab focus for spectators during scoring when no scoring dialog is open", async () => {
+  const spectatingScoring = fixture();
+  spectatingScoring.spectating = true;
+  spectatingScoring.viewerId = "";
+  spectatingScoring.phase = "scoring";
+  spectatingScoring.scoring = {
+    team: 0,
+    debt: 50,
+    debtBreakdown: [],
+    revision: 1,
+    reason: "Poppy went out.",
+    remaining: 50,
+    canceled: [],
+    usedPiles: [],
+    broken: [],
+    confirmed: false,
+    confirmedSides: [],
+    redThreeQualified: false,
+    options: [],
+    score: {
+      team: 0,
+      cards: 0,
+      debt: 50,
+      redThrees: 0,
+      redCredit: 0,
+      books: 0,
+      goingOut: 0,
+      total: -50,
+      canceled: [],
+      lostBooks: 0,
+      broken: [],
+      uncovered: 50,
+    },
+  };
+  vi.mocked(getRoom).mockResolvedValue(spectatingScoring);
+  openRoom();
+
+  await screen.findByText(/Watching · Players are settling the round/);
+  const cheatSheet = document.querySelector<HTMLElement>(
+    '.scoring-cheat-sheet-panel[role="dialog"]',
+  );
+  expect(cheatSheet?.getAttribute("aria-hidden")).toBe("true");
+
+  const roundButton = screen.getByRole("button", {
+    name: /Round \d+\. View round record/,
+  });
+  roundButton.focus();
+  const tab = new KeyboardEvent("keydown", {
+    key: "Tab",
+    bubbles: true,
+    cancelable: true,
+  });
+  document.dispatchEvent(tab);
+  expect(tab.defaultPrevented).toBe(false);
+  expect(document.activeElement).toBe(roundButton);
 });

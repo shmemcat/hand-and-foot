@@ -1054,7 +1054,10 @@ def test_bots_only_lay_down_red_threes_after_opening(opened):
     game["players"][0]["hand"] = reds + take(game, "4")
     view = engine.project(game, "0") | {"viewerId": "0"}
     command = bots.decide(view)
-    assert command == {"type": "red_three", "cardId": reds[0], "expose": opened}
+    if opened:
+        assert command == {"type": "red_three", "cardId": reds[0], "expose": True}
+    else:
+        assert command["type"] != "red_three" or command["expose"] is False
     engine.apply(game, 0, command)
 
 

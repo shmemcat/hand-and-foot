@@ -3,6 +3,14 @@ import { MELD_FLIGHT_MS } from "./useMeldMotion";
 
 type Layer = { node: HTMLElement; top: number };
 
+function readLayerTop(node: HTMLElement): number {
+  const computed = parseFloat(getComputedStyle(node).top);
+  if (Number.isFinite(computed)) return computed;
+  const inline = parseFloat(node.style.top);
+  if (Number.isFinite(inline)) return inline;
+  return node.offsetTop;
+}
+
 /** Keep existing cards sliding beneath a wild inserted into an open meld. */
 export function useMeldStackMotion(
   board: RefObject<HTMLDivElement | null>,
@@ -30,18 +38,23 @@ export function useMeldStackMotion(
     for (const pile of board.current?.querySelectorAll<HTMLElement>(
       ".meld-pile[data-meld-id]",
     ) ?? []) {
+      const prior = old?.piles.get(pile.dataset.meldId!);
       const layers = new Map<string, Layer>();
       for (const node of pile.querySelectorAll<HTMLElement>(
         ".meld-card-layer[data-card-id]",
       )) {
-        layers.set(node.dataset.cardId!, {
+        const id = node.dataset.cardId!;
+        const priorLayer = prior?.get(id);
+        layers.set(id, {
           node,
-          top: parseFloat(node.style.top),
+          top:
+            running.current.has(node) && priorLayer?.node === node
+              ? priorLayer.top
+              : readLayerTop(node),
         });
         visible.add(node);
       }
       piles.set(pile.dataset.meldId!, layers);
-      const prior = old?.piles.get(pile.dataset.meldId!);
       // Replays, removals, and book closing should settle immediately.
       const added =
         prior &&
@@ -59,16 +72,27 @@ export function useMeldStackMotion(
         }
       }
       if (reset || !added) continue;
-      for (const [id, { node, top }] of layers) {
+      for (const [id, layer] of layers) {
+        const { node } = layer;
         const from = prior.get(id);
-        if (from?.node !== node || from.top === top || !node.animate) continue;
-        const fromTop = running.current.has(node)
-          ? parseFloat(getComputedStyle(node).top)
-          : from.top;
-        running.current.get(node)?.cancel();
+        if (from?.node !== node || !node.animate) continue;
+        const wasRunning = running.current.has(node);
+        const fromTop = wasRunning ? readLayerTop(node) : from.top;
+        if (wasRunning) {
+          running.current.get(node)?.cancel();
+          running.current.delete(node);
+          layer.top = readLayerTop(node);
+        }
+        const toTop = layer.top;
+        if (
+          !Number.isFinite(fromTop) ||
+          !Number.isFinite(toTop) ||
+          fromTop === toTop
+        )
+          continue;
         // Animate the layer's local offset so card rotation and board zoom stay intact.
         const animation = node.animate(
-          [{ top: `${fromTop}px` }, { top: `${top}px` }],
+          [{ top: `${fromTop}px` }, { top: `${toTop}px` }],
           {
             duration: duration / speed,
             easing: "cubic-bezier(0.22, 0.68, 0.26, 1)",

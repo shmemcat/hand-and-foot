@@ -10,7 +10,7 @@
   opacity: 1;
 }
 .board-player[data-leading="true"] .board-player-score {
-  color: var(--secondary);
+  color: var(--secondary-text);
   transition: color 300ms;
 }
 .round-score-sheet {
@@ -68,8 +68,9 @@
       "table"
       "navigation"
       "hand";
-    grid-template-rows: 128px auto var(--table-browser-height) var(
-        --table-hand-height
+    grid-template-rows: 128px auto var(--table-browser-height) minmax(
+        var(--table-hand-height),
+        auto
       );
   }
   .game-page > .game-header {
@@ -90,7 +91,8 @@
   }
   .game-page > .hand-dock {
     grid-area: hand;
-    height: var(--table-hand-height);
+    height: auto;
+    min-height: var(--table-hand-height);
   }
   .game-page .player-lane,
   .game-page .opening-tableau-stage {
@@ -101,9 +103,6 @@
     overscroll-behavior: contain;
     scrollbar-width: thin;
     scrollbar-color: var(--emblem) transparent;
-  }
-  .game-page > .hand-dock {
-    min-height: 180px;
   }
   .game-page .empty-hand {
     min-height: 134px;
@@ -161,12 +160,21 @@
   .desktop-player-navigation > .player-board-nav {
     flex: 0 1 auto;
     flex-wrap: nowrap;
+    justify-content: safe center;
     width: max-content;
     min-width: 0;
     max-width: calc(100% - var(--table-deck-clearance));
     margin: 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: thin;
+    scrollbar-color: var(--emblem) transparent;
+  }
+  .desktop-player-navigation .board-player {
+    flex: 0 0 auto;
   }
   .desktop-player-navigation .board-player-text {
+    max-width: 130px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -206,6 +214,9 @@
   align-items: center;
   padding-bottom: 16px;
   border-bottom: 1px solid var(--line);
+}
+.game-header:has(.draw-first-tooltip:not([hidden])) {
+  z-index: 40;
 }
 /* Menu panels share the header's stacking context. Keep open menus above
    draw, meld, book, foot, opening, and scoring animation layers. */
@@ -1331,7 +1342,7 @@
   height: 106px;
   border: 1px solid var(--line);
   border-radius: 5px;
-  color: var(--secondary);
+  color: var(--secondary-text);
   font:
     500 22px Bitter,
     Georgia,
@@ -1396,7 +1407,7 @@
 }
 .meld-kind {
   margin-bottom: 6px;
-  color: var(--secondary);
+  color: var(--secondary-text);
   font-size: 11px;
   line-height: 1.5;
   text-align: center;
@@ -1482,7 +1493,7 @@
   font-variant-numeric: tabular-nums;
 }
 .meld-staged-count {
-  color: var(--secondary);
+  color: var(--secondary-text);
 }
 .game-page .empty-lane {
   flex-direction: column;
@@ -1746,6 +1757,20 @@
   right: 0;
   transform: none;
 }
+.draw-first-tooltip[data-align="start"] {
+  left: 0;
+  right: auto;
+  transform: none;
+}
+.draw-first-tooltip[data-align="center"] {
+  left: 50%;
+  right: auto;
+  transform: translateX(-50%);
+}
+.draw-first-tooltip[data-placement="below"] {
+  top: calc(100% + 10px);
+  bottom: auto;
+}
 .selection-count .clear-selection {
   padding: 0;
   background: transparent;
@@ -1854,7 +1879,7 @@
   .site-frame.table-frame:has(.game-page) {
     --hf-frame-my: clamp(4px, calc(-14px + 2.8dvh), 20px);
     --hf-frame-pt: clamp(10px, calc(-18px + 4.4dvh), 35px);
-    --hf-frame-pb: clamp(8px, calc(-6px + 2.2dvh), 20px);
+    --hf-frame-pb: clamp(10px, calc(-4px + 2.2dvh), 20px);
     --hf-nav-mb: clamp(4px, calc(-10px + 2.2dvh), 18px);
     margin-block: var(--hf-frame-my);
     padding-top: var(--hf-frame-pt);
@@ -1869,25 +1894,25 @@
   .opening-board > .game-page {
     --hf-card-w: clamp(46px, calc(18px + 4.4dvh), 62px);
     --hf-card-h: calc(var(--hf-card-w) * 1.403);
-    --hf-closed-card-h: clamp(50px, calc(-16px + 10.4dvh), 87px);
+    --hf-closed-card-h: clamp(46px, calc(-24px + 11.2dvh), 87px);
     --hf-closed-card-w: calc(var(--hf-closed-card-h) * 0.713);
     --hf-closed-row-h: calc(
-      var(--hf-closed-card-h) + clamp(38px, calc(16px + 3.4dvh), 51px)
+      var(--hf-closed-card-h) + clamp(34px, calc(4px + 4.8dvh), 51px)
     );
-    --meld-card-h: clamp(66px, calc(-10px + 11.8dvh), 106px);
+    --meld-card-h: clamp(54px, calc(-24px + 12.8dvh), 106px);
     --meld-card-w: calc(var(--meld-card-h) * 0.717);
-    --meld-layer-step: clamp(14px, calc(-5px + 3dvh), 25px);
+    --meld-layer-step: clamp(13px, calc(-7px + 3.1dvh), 25px);
     --hf-melds-gap: clamp(6px, calc(0px + 1dvh), 10px);
     --hf-header-height: clamp(98px, calc(42px + 8.8dvh), 128px);
     --table-browser-height: clamp(46px, calc(16px + 4.7dvh), 62px);
     --table-settlement-height: clamp(34px, calc(8px + 4.1dvh), 49px);
-    --table-hand-height: clamp(146px, calc(26px + 18.8dvh), 215px);
+    --table-hand-height: clamp(164px, calc(66px + 15.2dvh), 215px);
     --hf-chrome-budget: calc(
       var(--hf-frame-my) * 2 + var(--hf-frame-pt) + var(--hf-frame-pb) +
         var(--hf-nav-mb) + 56px
     );
     --table-piles-height: clamp(
-      264px,
+      246px,
       calc(
         100dvh - var(--hf-chrome-budget) - var(--hf-header-height) -
           var(--table-browser-height) - var(--table-hand-height)
@@ -1895,7 +1920,7 @@
       420px
     );
     grid-template-rows: var(--hf-header-height) auto var(--table-browser-height)
-      var(--table-hand-height);
+      minmax(var(--table-hand-height), auto);
   }
 
   .game-page > .board-carousel {
@@ -1918,7 +1943,7 @@
       "navigation"
       "hand";
     grid-template-rows: var(--hf-header-height) auto var(--table-browser-height)
-      var(--table-hand-height);
+      minmax(var(--table-hand-height), auto);
   }
 
   .board-carousel .melds {
@@ -2005,8 +2030,14 @@
   }
 
   .game-page > .hand-dock {
-    min-height: 0;
+    height: auto;
+    min-height: var(--table-hand-height);
     padding-top: clamp(4px, calc(-4px + 1.2dvh), 12px);
+  }
+
+  .game-page .hand-heading {
+    min-height: clamp(28px, calc(16px + 1.8dvh), 32px);
+    margin-bottom: clamp(2px, calc(-2px + 0.7dvh), 5px);
   }
 
   .game-page .empty-hand {
@@ -2024,8 +2055,8 @@
   }
 
   .game-page .hand-scroll {
-    padding-top: clamp(4px, calc(-6px + 1.6dvh), 14px);
-    padding-bottom: 3px;
+    padding-top: 14px;
+    padding-bottom: 4px;
   }
 
   .game-page .hand-scroll .card {
@@ -2036,5 +2067,89 @@
   .game-page .hand-actions {
     --hand-action-height: clamp(30px, calc(16px + 2.2dvh), 38px);
     padding-top: clamp(3px, calc(-4px + 1.1dvh), 10px);
+  }
+
+  .game-page .red-three-actions {
+    margin-top: clamp(4px, calc(-2px + 1dvh), 9px);
+    line-height: 1.3;
+  }
+}
+
+/* Narrow desktop (769px-1024px): keep turn prompts on their own row below the
+   header and keep 5-6 seats / 3 teams compact and contained inside the nav. */
+@media (min-width: 769px) and (max-width: 1024px) {
+  .site-frame.table-frame:has(.game-page) {
+    padding-inline: 20px;
+  }
+
+  .game-page,
+  .opening-board > .game-page {
+    --hf-message-height: 36px;
+    --table-deck-clearance: 168px;
+    grid-template-areas:
+      "header"
+      "hint"
+      "table"
+      "navigation"
+      "hand";
+    grid-template-rows: auto minmax(var(--hf-message-height), auto) auto
+      var(--table-browser-height) minmax(var(--table-hand-height), auto);
+  }
+
+  .game-header > .piles-row {
+    width: 156px;
+    gap: 12px;
+  }
+
+  .game-page > .turn-message,
+  .opening-board > .game-page > .turn-message {
+    grid-area: hint;
+    align-self: stretch;
+    min-height: var(--hf-message-height);
+    padding: 4px 12px 6px;
+    font-size: 13px;
+    line-height: 1.35;
+  }
+
+  .game-page:has(.spectator-menu) > .turn-message {
+    padding-right: 12px;
+  }
+
+  .desktop-player-navigation > .player-board-nav {
+    gap: 6px;
+    padding: 6px 6px 20px;
+  }
+
+  .desktop-player-navigation > .team-board-nav {
+    gap: 10px;
+  }
+
+  .desktop-player-navigation .board-player {
+    padding: 4px 6px;
+  }
+
+  .desktop-player-navigation .board-player-name {
+    gap: 4px;
+    font-size: 13px;
+  }
+
+  .desktop-player-navigation .board-player-text {
+    max-width: 88px;
+  }
+
+  .desktop-player-navigation .team-board-nav .board-player-text {
+    max-width: 72px;
+  }
+
+  .desktop-player-navigation .board-player-pair {
+    gap: 4px;
+  }
+
+  .desktop-player-navigation .board-partner-amp {
+    font-size: 12px;
+  }
+
+  .desktop-player-navigation .board-player-score {
+    font-size: 11px;
   }
 }

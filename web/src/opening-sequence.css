@@ -21,46 +21,46 @@
     --shuffle-offset: 28%;
     --shuffle-angle: 12deg;
   }
-}
-.game-page.round-opened > .board-carousel {
-  min-height: 390px;
-}
-.game-page.round-opened > .hand-dock {
-  min-height: var(--table-hand-height, 214px);
+  .game-page.round-opened > .board-carousel {
+    min-height: 390px;
+  }
+  .game-page.round-opened > .hand-dock {
+    min-height: var(--table-hand-height, 214px);
+  }
+  /* Reserve the gameplay board, navigation and hand before they appear. */
+  .opening-board > .game-page {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "header"
+      "hint"
+      "table"
+      "navigation"
+      "hand";
+    grid-template-rows:
+      auto 52px minmax(390px, auto) var(--table-browser-height, 72px)
+      var(--table-hand-height, 214px);
+  }
+  .opening-board > .game-page > .game-header {
+    grid-area: header;
+  }
+  .opening-board > .game-page > .turn-message {
+    grid-area: hint;
+  }
+  .opening-board > .game-page > .board-carousel {
+    grid-area: table;
+  }
+  .opening-board > .game-page > .board-browser {
+    grid-area: navigation;
+  }
+  .opening-board > .game-page > .hand-dock {
+    grid-area: hand;
+  }
 }
 @media (min-width: 769px) and (max-height: 990px) {
   .game-page.round-opened > .board-carousel {
     min-height: 0;
   }
-}
-/* Reserve the gameplay board, navigation and hand before they appear. */
-.opening-board > .game-page {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-areas:
-    "header"
-    "hint"
-    "table"
-    "navigation"
-    "hand";
-  grid-template-rows:
-    auto 52px minmax(390px, auto) var(--table-browser-height, 72px)
-    var(--table-hand-height, 214px);
-}
-.opening-board > .game-page > .game-header {
-  grid-area: header;
-}
-.opening-board > .game-page > .turn-message {
-  grid-area: hint;
-}
-.opening-board > .game-page > .board-carousel {
-  grid-area: table;
-}
-.opening-board > .game-page > .board-browser {
-  grid-area: navigation;
-}
-.opening-board > .game-page > .hand-dock {
-  grid-area: hand;
 }
 /* Visibility preserves the animation clock while another board is in view. */
 .opening-tableau-stage {

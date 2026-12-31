@@ -200,3 +200,61 @@ it.each([2, 3, 5])(
     ]);
   },
 );
+
+it("shows /active error and non-submitting Try again button even when a stale room exists", async () => {
+  let activeCalls = 0;
+  vi.mocked(request).mockImplementation(async (path) => {
+    if (path !== "/active") return { code: "ABC234" };
+    activeCalls += 1;
+    if (activeCalls === 1) {
+      return {
+        rooms: [
+          {
+            code: "OLD123",
+            playMode: "practice",
+            scoringMode: "individual",
+            capacity: 4,
+            phase: "play",
+            round: 1,
+          },
+        ],
+      };
+    }
+    if (activeCalls === 2) {
+      throw new Error("network down");
+    }
+    return { rooms: [] };
+  });
+
+  render(
+    <MemoryRouter initialEntries={["/game/join"]}>
+      <Routes>
+        <Route path="/game/join" element={<JoinGame />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+
+  await waitFor(() => expect(activeCalls).toBe(1));
+
+  // Trigger a refresh on window focus that fails while stale active.table stays set.
+  fireEvent(window, new Event("focus"));
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("Couldn’t check your current table");
+
+  const retryButton = screen.getByRole("button", {
+    name: "Try again",
+  }) as HTMLButtonElement;
+  expect(retryButton.type).toBe("button");
+
+  const codeInput = screen.getByRole("textbox", {
+    name: "Lobby code",
+  }) as HTMLInputElement;
+  expect(codeInput.value).toBe("");
+  const invalidHandler = vi.fn();
+  codeInput.addEventListener("invalid", invalidHandler);
+
+  fireEvent.click(retryButton);
+  await waitFor(() => expect(activeCalls).toBe(3));
+  expect(invalidHandler).not.toHaveBeenCalled();
+  expect(screen.queryByRole("alert")).toBeNull();
+});

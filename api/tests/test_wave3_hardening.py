@@ -61,13 +61,20 @@ def test_cards_cookie_secure_derived_from_public_url_or_env(tmp_path, monkeypatc
     monkeypatch.delenv("CARDS_PUBLIC_URL", raising=False)
     https_app = make_app(tmp_path, "https.sqlite", CARDS_PUBLIC_URL="https://cards.shmem.dev")
     assert https_app.config["CARDS_COOKIE_SECURE"] is True
+    assert https_app.config["SESSION_COOKIE_SECURE"] is True
 
     http_app = make_app(tmp_path, "http.sqlite", CARDS_PUBLIC_URL="http://localhost:3000")
     assert http_app.config["CARDS_COOKIE_SECURE"] is False
+    assert http_app.config["SESSION_COOKIE_SECURE"] is False
+
+    override_app = make_app(tmp_path, "override.sqlite", CARDS_PUBLIC_URL="https://cards.shmem.dev", SESSION_COOKIE_SECURE=False)
+    assert override_app.config["CARDS_COOKIE_SECURE"] is True
+    assert override_app.config["SESSION_COOKIE_SECURE"] is False
 
     monkeypatch.setenv("HANDANDFOOT_SECURE_COOKIE", "1")
     env_app = make_app(tmp_path, "env.sqlite", CARDS_PUBLIC_URL="http://localhost:3000")
     assert env_app.config["CARDS_COOKIE_SECURE"] is True
+    assert env_app.config["SESSION_COOKIE_SECURE"] is True
 
 
 def test_origin_enforcement_and_http_mutation_rate_limit(tmp_path):
@@ -75,6 +82,7 @@ def test_origin_enforcement_and_http_mutation_rate_limit(tmp_path):
         tmp_path,
         "origin.sqlite",
         TESTING=False,
+        CARDS_PUBLIC_URL="http://localhost:3004",
         RATE_LIMIT_ENABLED=True,
         HTTP_MUTATION_RATE_LIMIT=3,
         GAME_CREATIONS_PER_MINUTE=10,
@@ -326,6 +334,7 @@ def test_socket_connect_missing_auth_skips_http_rate_limit_and_handles_non_ascii
         tmp_path,
         "socket_guard.sqlite",
         TESTING=False,
+        CARDS_PUBLIC_URL="http://localhost:3004",
         RATE_LIMIT_ENABLED=True,
         HTTP_MUTATION_RATE_LIMIT=2,
         GAME_CREATIONS_PER_MINUTE=10,

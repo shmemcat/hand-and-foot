@@ -376,7 +376,15 @@ def remove_side(game, team):
                  if roster[(game["actor"] + offset) % len(roster)] in remaining)
     dealer = next(roster[(game["dealer"] - offset) % len(roster)] for offset in range(len(roster))
                   if roster[(game["dealer"] - offset) % len(roster)] in remaining)
+    departed = game.setdefault("departed", [])
     for player in removed:
+        if player.get("key") is not None or player.get("accountId") is not None or player.get("name"):
+            departed.append({
+                "id": player.get("id"),
+                "key": player.get("key"),
+                "accountId": player.get("accountId"),
+                "name": player.get("name"),
+            })
         for zone in [player["hand"], player["foot"], player["redThrees"], *player["piles"]]:
             game["replaced"].extend(zone)
         game.get("playerAchievements", {}).pop(player["id"], None)

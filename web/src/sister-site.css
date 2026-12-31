@@ -1486,9 +1486,10 @@ a {
 
 @media (max-height: 660px) and (max-width: 768px) {
   .site-frame.site-home {
-    height: 100dvh;
-    min-height: 0;
-    overflow: clip;
+    min-height: 100dvh;
+    height: auto;
+    overflow-x: clip;
+    overflow-y: auto;
     padding-bottom: max(16px, env(safe-area-inset-bottom, 0px));
   }
   .home-page {

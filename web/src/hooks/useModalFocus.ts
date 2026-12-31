@@ -8,7 +8,11 @@ export function useModalFocus(
   useEffect(() => {
     if (!active) return;
     const previous = document.activeElement as HTMLElement | null;
-    const dialogs = document.querySelectorAll<HTMLElement>('[role="dialog"]');
+    const dialogs = [
+      ...document.querySelectorAll<HTMLElement>(
+        '[role="dialog"]:not([aria-hidden="true"]):not([hidden])',
+      ),
+    ].filter((node) => !node.closest('[aria-hidden="true"], [hidden]'));
     const dialog = dialogs[dialogs.length - 1];
     if (!dialog) return;
     const focusable = () =>

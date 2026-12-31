@@ -464,9 +464,14 @@ export function Room() {
     !setup &&
     Boolean(
       snapshot &&
-        (["choose", "draw", "play", "round_over", "finished"].includes(
-          snapshot.phase,
-        ) ||
+        ([
+          "choose",
+          "draw",
+          "play",
+          "scoring",
+          "round_over",
+          "finished",
+        ].includes(snapshot.phase) ||
           scoring.enabled),
     );
   const handScope = `${snapshot?.code}:${snapshot?.round}:${snapshot?.viewerId}`;
@@ -568,11 +573,10 @@ export function Room() {
   );
   useModalFocus(
     !recordOpen &&
-      (scoresOpen ||
-        leaving ||
-        (!scoring.enabled && snapshot?.phase === "scoring") ||
-        (!resultsHidden &&
-          ["round_over", "finished"].includes(snapshot?.phase || ""))),
+      (leaving ||
+        (Boolean(snapshot) &&
+          ((review && !resultsHidden) ||
+            (scoresOpen && snapshot?.phase !== "scoring")))),
     `${snapshot?.phase}:${snapshot?.scoring?.revision}:${leaving}:${scoresOpen}:${resultsHidden}`,
     () => {
       if (leaving) setLeaving(false);
@@ -835,15 +839,15 @@ export function Room() {
   const actor = snapshot?.players.find(
     (player) => player.id === snapshot.actorId,
   );
-  const myTurn = Boolean(
+  const viewerTurn = Boolean(
     snapshot &&
       !opening.state &&
       (!roomSnapshot?.opening || roomSnapshot.opening.complete) &&
-      !turnReady.blocking &&
       viewer &&
       snapshot.actorId === viewer.id &&
       ["draw", "play"].includes(snapshot.phase),
   );
+  const myTurn = viewerTurn && !turnReady.blocking;
   const turnAlertReady =
     (!opening.state || opening.state.step === 4) &&
     snapshot?.playMode === "online" &&
@@ -1624,6 +1628,8 @@ export function Room() {
               <DrawFirstHint
                 blocked={myTurn && needsSecondDraw}
                 label="Discard pile"
+                align="start"
+                placement="below"
               >
                 <button
                   className={`pile-button discard-pickup ${pickup ? "pickup-active" : ""}`}
@@ -1787,7 +1793,10 @@ export function Room() {
               </>
             ) : pickup ? (
               "Play the top discard onto your board."
-            ) : myTurn && needsSecondDraw ? (
+            ) : myTurn &&
+              !tableMotion.blocking &&
+              !mobileMotion.blocking &&
+              needsSecondDraw ? (
               "Draw your second card from the deck before discarding."
             ) : motion ? (
               snapshot.message
@@ -1797,7 +1806,9 @@ export function Room() {
               ) : (
                 "Choose a pile for your hand. The other becomes your foot."
               )
-            ) : myTurn ? (
+            ) : viewerTurn &&
+              !tableMotion.blocking &&
+              !mobileMotion.blocking ? (
               snapshot.phase === "draw" ? (
                 `Your turn. Draw ${snapshot.drawCount || 2} cards, or play the top discard.`
               ) : (
@@ -2320,6 +2331,7 @@ export function Room() {
                       <DrawFirstHint
                         blocked={pickupStagingLocked || needsSecondDraw}
                         label="Stage meld"
+                        align="start"
                         hint={
                           pickupStagingLocked
                             ? "Play your meld that includes the discard first, then draw before staging more"

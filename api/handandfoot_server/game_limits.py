@@ -1,7 +1,7 @@
 """Per-player creation and unfinished-game limits for this single worker."""
 
 import time
-from flask import current_app, jsonify
+from flask import current_app, has_request_context, jsonify, request
 
 
 class GameLimit(ValueError):
@@ -19,7 +19,7 @@ def ensure_capacity(count, *, player=None):
         )
 
 
-def check_creation(key, count=0):
+def check_creation(key, count=0, *, client_ip=None):
     ensure_capacity(count)
     now = time.monotonic()
     recent = current_app.extensions.setdefault("game_creation_times", {})
@@ -35,7 +35,26 @@ def check_creation(key, count=0):
             "CREATION_RATE_LIMIT",
             429,
         )
+    if client_ip is None and has_request_context():
+        client_ip = request.remote_addr or None
+    ip_times = None
+    if client_ip:
+        ip_recent = current_app.extensions.setdefault("ip_game_creation_times", {})
+        for addr in list(ip_recent):
+            ip_recent[addr] = [t for t in ip_recent[addr] if t > now - 60]
+            if not ip_recent[addr]:
+                del ip_recent[addr]
+        ip_times = ip_recent.setdefault(client_ip, [])
+        ip_limit = current_app.config.get("GAME_CREATIONS_PER_MINUTE_PER_IP", 20)
+        if len(ip_times) >= ip_limit:
+            raise GameLimit(
+                "Please wait a minute before creating another game or lobby from this network.",
+                "CREATION_RATE_LIMIT",
+                429,
+            )
     times.append(now)
+    if ip_times is not None:
+        ip_times.append(now)
 
 
 def register_limits(app):

@@ -85,8 +85,9 @@
   white-space: nowrap;
 }
 
-.menuItem:hover {
-  color: var(--link);
+.menuItem:hover,
+.menuItem:focus-visible {
+  color: var(--button-text);
   background-color: var(--primary);
 }
 

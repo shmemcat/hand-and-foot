@@ -27,6 +27,7 @@ from .schema import REVISION, schema_ready, upgrade_schema
 from .work_queue import bot_seat as pending_bot_seat, needs_work, round_ready
 from .storage_cleanup import CLEANUP_INTERVAL_SECONDS, cleanup_closed_games, mark_terminal
 from .game_limits import GameLimit, check_creation, ensure_capacity, open_games
+from .leaderboard import invalidate_leaderboard_cache
 
 ROOT = "/api/hand-and-foot"
 NAMESPACE = "/hand-and-foot"
@@ -35,7 +36,10 @@ LAST_SEEN_WRITE_INTERVAL = 30.0
 SOCKET_RATE_LIMIT = 100
 SOCKET_RATE_WINDOW = 10.0
 MAX_SOCKET_CONNECTIONS = int(os.environ.get("HANDANDFOOT_MAX_SOCKET_CONNECTIONS", "96"))
+MAX_SOCKET_CONNECTIONS_PER_IP = int(os.environ.get("HANDANDFOOT_MAX_SOCKET_CONNECTIONS_PER_IP", "16"))
+SOCKET_CONNECT_TIMEOUT = float(os.environ.get("HANDANDFOOT_SOCKET_CONNECT_TIMEOUT", "15"))
 HTTP_MUTATION_WINDOW = 60.0
+HTTP_READ_WINDOW = 60.0
 BOT_NAMES = ("Emily", "Nelson", "Maddie", "Tim", "Mary", "John", "Ariel", "Brad", "Kelly", "Sam")
 
 
@@ -66,7 +70,10 @@ def create_app(config=None):
         MAX_CONTENT_LENGTH=32768, START_WORKER=True, BOT_INTERVAL=1.5,
         TRUSTED_PROXY_HOPS=int(os.environ.get("TRUSTED_PROXY_HOPS", "0")),
         MAX_SOCKET_CONNECTIONS=int(os.environ.get("HANDANDFOOT_MAX_SOCKET_CONNECTIONS", str(MAX_SOCKET_CONNECTIONS))),
+        MAX_SOCKET_CONNECTIONS_PER_IP=int(os.environ.get("HANDANDFOOT_MAX_SOCKET_CONNECTIONS_PER_IP", str(MAX_SOCKET_CONNECTIONS_PER_IP))),
+        SOCKET_CONNECT_TIMEOUT=float(os.environ.get("HANDANDFOOT_SOCKET_CONNECT_TIMEOUT", str(SOCKET_CONNECT_TIMEOUT))),
         HTTP_MUTATION_RATE_LIMIT=240,
+        HTTP_READ_RATE_LIMIT=120,
         ALLOWED_ORIGINS=[value.strip() for value in os.environ.get("CORS_ORIGINS", "http://127.0.0.1:3004,http://localhost:3004,http://127.0.0.1:3000,http://localhost:3000,https://cards.shmem.dev").split(",") if value.strip()],
         CARDS_ACCOUNTS_URL=os.environ.get("CARDS_ACCOUNTS_URL", ""),
         CARDS_SERVICE_ID=os.environ.get("CARDS_SERVICE_ID", "handandfoot-game"),
@@ -80,12 +87,28 @@ def create_app(config=None):
         SOURCE_REVISION=os.environ.get("HANDANDFOOT_SOURCE_REVISION", "unknown"),
     )
     app.config.update(config or {})
+    secure_env = os.environ.get("HANDANDFOOT_SECURE_COOKIE")
+    public_https = app.config["CARDS_PUBLIC_URL"].startswith("https://")
+    public_url_in_config = bool(config and "CARDS_PUBLIC_URL" in config)
+    public_url_in_env = "CARDS_PUBLIC_URL" in os.environ
     if not (config and "CARDS_COOKIE_SECURE" in config):
-        public_https = app.config["CARDS_PUBLIC_URL"].startswith("https://")
-        app.config["CARDS_COOKIE_SECURE"] = (
-            os.environ.get("HANDANDFOOT_SECURE_COOKIE") == "1"
-            or (public_https and (not app.testing or (config and "CARDS_PUBLIC_URL" in config) or "CARDS_PUBLIC_URL" in os.environ))
-        )
+        if secure_env == "0":
+            app.config["CARDS_COOKIE_SECURE"] = False
+        elif secure_env == "1":
+            app.config["CARDS_COOKIE_SECURE"] = True
+        else:
+            app.config["CARDS_COOKIE_SECURE"] = public_https and (
+                not app.testing or public_url_in_config or public_url_in_env
+            )
+    if not (config and "SESSION_COOKIE_SECURE" in config):
+        if secure_env == "0":
+            app.config["SESSION_COOKIE_SECURE"] = False
+        elif secure_env == "1":
+            app.config["SESSION_COOKIE_SECURE"] = True
+        else:
+            app.config["SESSION_COOKIE_SECURE"] = public_https and (
+                public_url_in_config or (public_url_in_env and not app.testing)
+            )
     if not (config and "ALLOWED_ORIGINS" in config) and "CORS_ORIGINS" not in os.environ:
         parsed_public = urlsplit(app.config["CARDS_PUBLIC_URL"])
         if parsed_public.scheme in ("http", "https") and parsed_public.netloc:
@@ -98,6 +121,12 @@ def create_app(config=None):
     max_sockets = app.config["MAX_SOCKET_CONNECTIONS"]
     if type(max_sockets) is not int or max_sockets < 1:
         raise ValueError("MAX_SOCKET_CONNECTIONS must be a positive integer.")
+    max_sockets_per_ip = app.config["MAX_SOCKET_CONNECTIONS_PER_IP"]
+    if type(max_sockets_per_ip) is not int or max_sockets_per_ip < 1:
+        raise ValueError("MAX_SOCKET_CONNECTIONS_PER_IP must be a positive integer.")
+    connect_timeout = app.config["SOCKET_CONNECT_TIMEOUT"]
+    if isinstance(connect_timeout, bool) or not isinstance(connect_timeout, (int, float)) or connect_timeout <= 0:
+        raise ValueError("SOCKET_CONNECT_TIMEOUT must be a positive number.")
     database_url = make_url(app.config["SQLALCHEMY_DATABASE_URI"])
     if database_url.drivername == "postgresql":
         database_url = database_url.set(drivername="postgresql+psycopg2")
@@ -126,15 +155,23 @@ def create_app(config=None):
     socket_actors = {}
     socket_limits = defaultdict(deque)
     http_limits = defaultdict(deque)
+    read_limit_lock = threading.Lock()
+    http_read_limits = defaultdict(deque)
     subscriptions = {}
     spectator_rooms = {}
     spectator_profiles = {}
     empty_lobbies = {}
     lobby_departures = {}
+    app.extensions["empty_lobbies"] = empty_lobbies
+    app.extensions["lobby_departures"] = lobby_departures
     next_storage_cleanup = [time.monotonic() + CLEANUP_INTERVAL_SECONDS]
 
     eio = socketio.server.eio
     eio_pending = [0]
+    eio_ip_by_sid = {}
+    eio_pending_by_ip = defaultdict(int)
+    test_socket_ips = {}
+    eio_unauthed_deadlines = {}
     eio_connect_state = threading.local()
     orig_eio_handle_request = eio.handle_request
     orig_eio_handle_connect = eio._handle_connect
@@ -146,10 +183,20 @@ def create_app(config=None):
         for eio_sid, eio_sock in list(eio.sockets.items()):
             if getattr(eio_sock, "closed", False):
                 eio.sockets.pop(eio_sid, None)
+                eio_ip_by_sid.pop(eio_sid, None)
+                eio_unauthed_deadlines.pop(eio_sid, None)
+        for eio_sid in list(eio_ip_by_sid):
+            if eio_sid not in eio.sockets:
+                eio_ip_by_sid.pop(eio_sid, None)
+        for eio_sid in list(eio_unauthed_deadlines):
+            if eio_sid not in eio.sockets:
+                eio_unauthed_deadlines.pop(eio_sid, None)
 
     def _close_eio_session(eio_sid):
         with lock:
             eio_sock = eio.sockets.get(eio_sid)
+            eio_ip_by_sid.pop(eio_sid, None)
+            eio_unauthed_deadlines.pop(eio_sid, None)
         if eio_sock is not None:
             try:
                 eio_sock.close(wait=False, abort=True, reason=eio.reason.SERVER_DISCONNECT)
@@ -159,6 +206,38 @@ def create_app(config=None):
                 if eio.sockets.get(eio_sid) is eio_sock:
                     eio.sockets.pop(eio_sid, None)
         socketio.server.environ.pop(eio_sid, None)
+
+    def prune_unauthed_sockets(now=None):
+        now = time.monotonic() if now is None else now
+        expired = []
+        with lock:
+            _prune_closed_eio_sockets()
+            for eio_sid, deadline in list(eio_unauthed_deadlines.items()):
+                if socketio.server.manager.sid_from_eio_sid(eio_sid, NAMESPACE) is not None:
+                    eio_unauthed_deadlines.pop(eio_sid, None)
+                    continue
+                if deadline <= now:
+                    eio_unauthed_deadlines.pop(eio_sid, None)
+                    expired.append(eio_sid)
+        for eio_sid in expired:
+            _close_eio_session(eio_sid)
+        return len(expired)
+
+    app.extensions["prune_unauthed_sockets"] = prune_unauthed_sockets
+
+    def _forbidden_socket_request(message="This request did not come from the game site."):
+        return {
+            "status": "403 Forbidden",
+            "headers": [
+                ("Content-Type", "application/json"),
+                ("Cache-Control", "no-store"),
+                ("X-Content-Type-Options", "nosniff"),
+            ],
+            "response": json.dumps({
+                "error": message,
+                "code": "REJECTED",
+            }).encode("utf-8"),
+        }
 
     def _bad_websocket_request(message="Invalid websocket upgrade"):
         bad = eio._bad_request(message)
@@ -235,6 +314,14 @@ def create_app(config=None):
     def _guarded_eio_handle_connect(environ, start_response, transport, jsonp_index=None):
         if transport == "websocket" and not _has_websocket_upgrade_headers(environ):
             return _bad_websocket_request()
+        origin = environ.get("HTTP_ORIGIN")
+        if origin is not None:
+            if origin not in app.config["ALLOWED_ORIGINS"]:
+                return _forbidden_socket_request()
+        elif transport == "websocket" and not app.testing:
+            return _forbidden_socket_request()
+        prune_unauthed_sockets()
+        client_ip = environ.get("REMOTE_ADDR") or "unknown"
         with lock:
             _prune_closed_eio_sockets()
             test_only_active = sum(
@@ -254,10 +341,31 @@ def create_app(config=None):
                         "code": "SOCKET_CAPACITY",
                     }).encode("utf-8"),
                 }
+            ip_active = (
+                sum(1 for ip in eio_ip_by_sid.values() if ip == client_ip)
+                + eio_pending_by_ip[client_ip]
+                + sum(1 for sid, ip in test_socket_ips.items() if sid in active_sockets and ip == client_ip)
+            )
+            if ip_active >= app.config["MAX_SOCKET_CONNECTIONS_PER_IP"]:
+                return {
+                    "status": "429 Too Many Requests",
+                    "headers": [
+                        ("Content-Type", "application/json"),
+                        ("Retry-After", "10"),
+                        ("Cache-Control", "no-store"),
+                        ("X-Content-Type-Options", "nosniff"),
+                    ],
+                    "response": json.dumps({
+                        "error": "Too many live connections from this network. Close unused tabs and try again.",
+                        "code": "SOCKET_IP_LIMIT",
+                    }).encode("utf-8"),
+                }
             if transport == "websocket" and not _has_websocket_handshake_headers(environ):
                 return _bad_websocket_request()
             eio_pending[0] += 1
+            eio_pending_by_ip[client_ip] += 1
             eio_connect_state.reserved = True
+            eio_connect_state.client_ip = client_ip
             eio_connect_state.eio_sid = None
         failed = False
         try:
@@ -273,10 +381,18 @@ def create_app(config=None):
         finally:
             eio_sid = getattr(eio_connect_state, "eio_sid", None)
             eio_connect_state.eio_sid = None
+            reserved_ip = getattr(eio_connect_state, "client_ip", None)
+            eio_connect_state.client_ip = None
             if getattr(eio_connect_state, "reserved", False):
                 eio_connect_state.reserved = False
                 with lock:
                     eio_pending[0] = max(0, eio_pending[0] - 1)
+                    if reserved_ip is not None:
+                        remaining = eio_pending_by_ip.get(reserved_ip, 0) - 1
+                        if remaining > 0:
+                            eio_pending_by_ip[reserved_ip] = remaining
+                        else:
+                            eio_pending_by_ip.pop(reserved_ip, None)
             if eio_sid is not None and (transport == "websocket" or failed):
                 with lock:
                     still_tracked = eio_sid in eio.sockets or eio_sid in socketio.server.environ
@@ -284,11 +400,24 @@ def create_app(config=None):
                     _close_eio_session(eio_sid)
 
     def _guarded_eio_connect(eio_sid, environ):
+        client_ip = getattr(eio_connect_state, "client_ip", None) or environ.get("REMOTE_ADDR") or "unknown"
         if getattr(eio_connect_state, "reserved", False):
             eio_connect_state.reserved = False
             eio_connect_state.eio_sid = eio_sid
             with lock:
                 eio_pending[0] = max(0, eio_pending[0] - 1)
+                remaining = eio_pending_by_ip.get(client_ip, 0) - 1
+                if remaining > 0:
+                    eio_pending_by_ip[client_ip] = remaining
+                else:
+                    eio_pending_by_ip.pop(client_ip, None)
+                eio_ip_by_sid[eio_sid] = client_ip
+                eio_unauthed_deadlines[eio_sid] = time.monotonic() + app.config["SOCKET_CONNECT_TIMEOUT"]
+        else:
+            with lock:
+                if eio_sid in eio.sockets:
+                    eio_ip_by_sid[eio_sid] = client_ip
+                    eio_unauthed_deadlines[eio_sid] = time.monotonic() + app.config["SOCKET_CONNECT_TIMEOUT"]
         return orig_eio_connect(eio_sid, environ)
 
     def _guarded_eio_disconnect(eio_sid, reason=None):
@@ -297,6 +426,8 @@ def create_app(config=None):
         finally:
             with lock:
                 eio.sockets.pop(eio_sid, None)
+                eio_ip_by_sid.pop(eio_sid, None)
+                eio_unauthed_deadlines.pop(eio_sid, None)
 
     def _guarded_sio_handle_connect(eio_sid, namespace, data):
         if eio_sid not in socketio.server.environ:
@@ -304,6 +435,9 @@ def create_app(config=None):
         orig_sio_handle_connect(eio_sid, namespace, data)
         ns = namespace or "/"
         manager = socketio.server.manager
+        if manager.sid_from_eio_sid(eio_sid, NAMESPACE) is not None:
+            with lock:
+                eio_unauthed_deadlines.pop(eio_sid, None)
         if manager.sid_from_eio_sid(eio_sid, ns) is None:
             has_other_namespace = any(
                 manager.sid_from_eio_sid(eio_sid, other_ns) is not None
@@ -382,17 +516,22 @@ def create_app(config=None):
             return actor()
         previous = session.get("account_owner")
         current = f"account:{user.id}" if user else None
-        rooms_to_announce = []
-        rooms_to_leave = []
-        deliveries = []
-        sids_to_disconnect = []
-        with lock:
-            key = actor()
-            if current and previous != current and session.get("guest"):
+        if current and previous != current and session.get("guest"):
+            rooms_to_announce = []
+            rooms_to_leave = []
+            deliveries = []
+            sids_to_disconnect = []
+            with lock:
+                db.session.rollback()
+                db.session.expire_all()
+                key = actor()
+                if getattr(g, "handandfoot_user", None) is None or not key.startswith("account:"):
+                    raise PermissionError("This account is no longer available.")
                 # Only signed browser-owned waiting seats transfer. Played guest
                 # games and their results never become account results.
                 guest_key = session["guest"]
                 affected_watched = set()
+                disconnected_subs = []
                 for row in Room.query.filter(Room.payload["status"].as_string() == "lobby").all():
                     if not any(p.get("key") == guest_key for p in row.payload.get("players", [])):
                         continue
@@ -415,10 +554,12 @@ def create_app(config=None):
                         guest.update(key=key, name=user.username, accountId=user.id, profileIcon=user.profile_icon, cardBack=user.handandfoot_card_back)
                     data["token"] = engine.uid()
                     save(row, data)
+                    clear_lobby_departure((row.code, guest["id"]))
                     rooms_to_announce.append((row.code, data["revision"]))
                     for sid, principal in list(socket_actors.items()):
                         if principal == guest_key:
                             active_sockets.discard(sid)
+                            test_socket_ips.pop(sid, None)
                             socket_actors.pop(sid, None)
                             socket_limits.pop(sid, None)
                             watched = spectator_rooms.pop(sid, None)
@@ -428,26 +569,37 @@ def create_app(config=None):
                                 rooms_to_leave.append((watched, sid))
                             prev_sub = subscriptions.pop(sid, None)
                             if prev_sub:
-                                lobby_departures.pop(prev_sub, None)
+                                clear_lobby_departure(prev_sub)
+                                disconnected_subs.append(prev_sub)
                                 rooms_to_leave.append((prev_sub[0], sid))
                             sids_to_disconnect.append(sid)
+                for prev_sub in dict.fromkeys(disconnected_subs):
+                    if prev_sub in subscriptions.values():
+                        continue
+                    prev_row = db.session.get(Room, prev_sub[0])
+                    if prev_row is not None and prev_row.payload.get("status") == "playing":
+                        update = presence(*prev_sub, away=True)
+                        if update is not None:
+                            rooms_to_announce.append(update)
                 for watched in affected_watched:
                     deliveries.extend(spectator_deliveries(watched))
-            if previous != current:
-                session["account_owner"] = current
-        for room_code, sid in rooms_to_leave:
-            try:
-                leave_room(room_code, sid=sid, namespace=NAMESPACE)
-            except Exception:
-                app.logger.debug("Room leave skipped for %s", sid, exc_info=True)
-        for room_code, revision in rooms_to_announce:
-            announce(room_code, revision)
-        emit_spectator_deliveries(deliveries)
-        for sid in sids_to_disconnect:
-            try:
-                socketio.server.disconnect(sid, namespace=NAMESPACE)
-            except Exception:
-                app.logger.debug("Socket disconnect skipped for %s", sid, exc_info=True)
+            for room_code, sid in rooms_to_leave:
+                try:
+                    leave_room(room_code, sid=sid, namespace=NAMESPACE)
+                except Exception:
+                    app.logger.debug("Room leave skipped for %s", sid, exc_info=True)
+            for room_code, revision in rooms_to_announce:
+                announce(room_code, revision)
+            emit_spectator_deliveries(deliveries)
+            for sid in sids_to_disconnect:
+                try:
+                    socketio.server.disconnect(sid, namespace=NAMESPACE)
+                except Exception:
+                    app.logger.debug("Socket disconnect skipped for %s", sid, exc_info=True)
+        else:
+            key = actor()
+        if previous != current:
+            session["account_owner"] = current
         return key
 
     @app.before_request
@@ -476,6 +628,29 @@ def create_app(config=None):
                         del http_limits[addr]
             queue = http_limits[client_ip]
             cutoff = now - HTTP_MUTATION_WINDOW
+            while queue and queue[0] < cutoff:
+                queue.popleft()
+            if len(queue) >= limit:
+                raise GameLimit("Please slow down and try again.", "RATE_LIMITED", 429)
+            queue.append(now)
+
+    def check_http_read_rate_limit():
+        if not app.config.get("RATE_LIMIT_ENABLED", not app.testing):
+            return
+        limit = app.config.get("HTTP_READ_RATE_LIMIT", 120)
+        now = time.monotonic()
+        client_ip = request.remote_addr or "unknown"
+        with read_limit_lock:
+            if len(http_read_limits) > 2048:
+                cutoff = now - HTTP_READ_WINDOW
+                for addr in list(http_read_limits):
+                    q = http_read_limits[addr]
+                    while q and q[0] < cutoff:
+                        q.popleft()
+                    if not q:
+                        del http_read_limits[addr]
+            queue = http_read_limits[client_ip]
+            cutoff = now - HTTP_READ_WINDOW
             while queue and queue[0] < cutoff:
                 queue.popleft()
             if len(queue) >= limit:
@@ -613,6 +788,7 @@ def create_app(config=None):
         row.payload = data
         row.updated_at = time.time()
         game = data.get("game")
+        leaderboard_dirty = False
         if game and game.get("playerAchievements") and not data.get("developmentFixture"):
             earned = set()
             for player in game["players"]:
@@ -632,16 +808,43 @@ def create_app(config=None):
                 )}
                 for user_id, achievement_id in earned - existing:
                     db.session.add(AchievementUnlock(user_id=user_id, achievement_id=achievement_id))
+                    leaderboard_dirty = True
         if game and game["phase"] == "finished" and not game.get("endedByConcession") and not data.get("developmentFixture") and not db.session.get(MatchResult, game["matchId"]):
-            db.session.add(MatchResult(id=game["matchId"], completed_at=time.time(), payload={
+            active_ids = {p["id"] for p in game["players"]}
+            departed = []
+            seen_departed = {}
+            for source in (data.get("players", []), game.get("departed", [])):
+                for p in source:
+                    if p.get("id") in active_ids:
+                        continue
+                    key = p.get("key")
+                    account_id = p.get("accountId")
+                    name = p.get("name")
+                    if key is None and account_id is None and (not name or name == "Deleted player"):
+                        continue
+                    sig = (account_id, name)
+                    if sig in seen_departed:
+                        if seen_departed[sig]["key"] is None and key is not None:
+                            seen_departed[sig]["key"] = key
+                        continue
+                    entry = {"key": key, "accountId": account_id, "name": name}
+                    seen_departed[sig] = entry
+                    departed.append(entry)
+            payload = {
                 "code": data["code"], "mode": data["scoringMode"], "playMode": data["playMode"], "targetScore": game["targetScore"],
                 "botDifficulty": data.get("botDifficulty", bots.DEFAULT_DIFFICULTY),
-                "players": [{"key": p.get("key"), "accountId": p.get("accountId"), "team": p["team"], "utcOffsetMinutes": p.get("utcOffsetMinutes"), "achievements": game.get("playerAchievements", {}).get(p["id"], [])} for p in game["players"]],
+                "players": [{"key": p.get("key"), "accountId": p.get("accountId"), "name": p.get("name"), "team": p["team"], "utcOffsetMinutes": p.get("utcOffsetMinutes"), "achievements": game.get("playerAchievements", {}).get(p["id"], [])} for p in game["players"]],
                 "startedAt": game.get("startedAt"),
                 "scores": [side["score"] for side in game["sides"]], "winners": game["winners"],
                 "history": game["history"], "ruleset": game["ruleset"],
-            }))
+            }
+            if departed:
+                payload["departed"] = departed
+            db.session.add(MatchResult(id=game["matchId"], completed_at=time.time(), payload=payload))
+            leaderboard_dirty = True
         db.session.commit()
+        if leaderboard_dirty:
+            invalidate_leaderboard_cache(app)
 
     def announce(code, revision):
         try:
@@ -696,6 +899,7 @@ def create_app(config=None):
             affected_watched = set()
             for sid in sids:
                 active_sockets.discard(sid)
+                test_socket_ips.pop(sid, None)
                 socket_actors.pop(sid, None)
                 socket_limits.pop(sid, None)
                 watched = spectator_rooms.pop(sid, None)
@@ -705,7 +909,7 @@ def create_app(config=None):
                     rooms_to_leave.append((watched, sid))
                 previous = subscriptions.pop(sid, None)
                 if previous:
-                    lobby_departures.pop(previous, None)
+                    clear_lobby_departure(previous)
                     rooms_to_leave.append((previous[0], sid))
             deliveries = []
             for watched in affected_watched:
@@ -868,21 +1072,21 @@ def create_app(config=None):
 
     @app.get(ROOT + "/active")
     def active_rooms():
+        check_http_read_rate_limit()
         key = actor()
         recent = []
-        with lock:
-            for row in Room.query.filter(Room.payload["status"].as_string() == "playing").order_by(Room.updated_at.desc(), Room.code).yield_per(200):
-                data = row.payload
-                game = data.get("game")
-                if not active_table(data, key):
-                    continue
-                # Listing saved tables does not reclaim an absent seat or expose cards.
-                recent.append({"code": row.code, "playMode": data["playMode"],
-                    "scoringMode": data["scoringMode"], "capacity": data["capacity"],
-                    "phase": game["phase"] if game else "lobby", "round": game["round"] if game else 0,
-                    "botDifficulty": data.get("botDifficulty", bots.DEFAULT_DIFFICULTY),
-                    "names": [p["name"] for p in players(data)],
-                    "yourTurn": bool(game and game["phase"] in ("draw", "play") and game["players"][game["actor"]].get("key") == key)})
+        for row in Room.query.filter(Room.payload["status"].as_string() == "playing").order_by(Room.updated_at.desc(), Room.code).yield_per(200):
+            data = row.payload
+            game = data.get("game")
+            if not active_table(data, key):
+                continue
+            # Listing saved tables does not reclaim an absent seat or expose cards.
+            recent.append({"code": row.code, "playMode": data["playMode"],
+                "scoringMode": data["scoringMode"], "capacity": data["capacity"],
+                "phase": game["phase"] if game else "lobby", "round": game["round"] if game else 0,
+                "botDifficulty": data.get("botDifficulty", bots.DEFAULT_DIFFICULTY),
+                "names": [p["name"] for p in players(data)],
+                "yourTurn": bool(game and game["phase"] in ("draw", "play") and game["players"][game["actor"]].get("key") == key)})
         return jsonify(rooms=recent)
 
     def has_pending_records(payload):
@@ -1085,7 +1289,11 @@ def create_app(config=None):
                 departed_sids = [sid for sid, sub in list(subscriptions.items()) if sub == membership]
                 for sid in departed_sids:
                     subscriptions.pop(sid, None)
-                lobby_departures.pop(membership, None)
+                clear_lobby_departure(membership)
+            if data["status"] == "closed" or action == "start":
+                empty_lobbies.pop(code, None)
+                for pending_membership in [m for m in lobby_departures if m[0] == code]:
+                    lobby_departures.pop(pending_membership, None)
             result = {"left": True} if action in ("leave", "concede") else projection(data, actor())
         for sid in departed_sids:
             try:
@@ -1103,25 +1311,25 @@ def create_app(config=None):
 
     @app.get(ROOT + "/scores")
     def scores():
+        check_http_read_rate_limit()
         key = actor()
         recent = []
-        with lock:
-            for row in MatchResult.query.order_by(MatchResult.completed_at.desc(), MatchResult.id).yield_per(200):
-                data = row.payload
-                player = next((p for p in data["players"] if p.get("key") == key), None)
-                if player:
-                    recent.append({"id": row.id, "code": data["code"], "mode": data["mode"], "playMode": data.get("playMode"), "score": data["scores"][player["team"]], "won": player["team"] in data["winners"], "date": row.completed_at})
-                    if len(recent) == 30:
-                        break
+        for row in MatchResult.query.order_by(MatchResult.completed_at.desc(), MatchResult.id).yield_per(200):
+            data = row.payload
+            player = next((p for p in data["players"] if p.get("key") == key), None)
+            if player:
+                recent.append({"id": row.id, "code": data["code"], "mode": data["mode"], "playMode": data.get("playMode"), "score": data["scores"][player["team"]], "won": player["team"] in data["winners"], "date": row.completed_at})
+                if len(recent) == 30:
+                    break
         return jsonify(recent)
 
     @app.get(ROOT + "/achievements")
     def achievements():
         from .achievements import account_summary
+        check_http_read_rate_limit()
         if getattr(g, "handandfoot_user", None) is None:
             return jsonify(error="Sign in to see your statistics and achievements."), 401
-        with lock:
-            return jsonify(account_summary(actor()))
+        return jsonify(account_summary(actor()))
 
     @app.post(ROOT + "/achievements")
     def unlock_achievement():
@@ -1139,11 +1347,13 @@ def create_app(config=None):
             if not db.session.get(AchievementUnlock, (user.id, "geezer")):
                 db.session.add(AchievementUnlock(user_id=user.id, achievement_id="geezer"))
                 db.session.commit()
+                invalidate_leaderboard_cache(app)
         return jsonify(unlocks=["geezer"])
 
     @app.get(ROOT + "/leaderboard")
     def leaderboard():
         from .leaderboard import standings
+        check_http_read_rate_limit()
         category = request.args.get("category")
         if category is None:
             # Preserve links from older clients and completed matches.
@@ -1151,7 +1361,7 @@ def create_app(config=None):
             if mode not in ("practice", "online", "achievements"):
                 raise ValueError("Choose Against Bots, Multiplayer, or Achievements.")
             category = {"practice": "medium", "online": "multiplayer", "achievements": "achievements"}[mode]
-        return jsonify(standings(category, accounts, lock))
+        return jsonify(standings(category, accounts))
 
     @socketio.on("connect", namespace="/")
     def reject_default_namespace(auth=None):
@@ -1160,9 +1370,20 @@ def create_app(config=None):
     @socketio.on("connect", namespace=NAMESPACE)
     def socket_connect(auth):
         sid = request.sid
+        eio_sid = socketio.server.manager.eio_sid_from_sid(sid, NAMESPACE)
+        client_ip = request.remote_addr or "unknown"
         with lock:
             if sid not in active_sockets and len(active_sockets) >= app.config["MAX_SOCKET_CONNECTIONS"]:
                 raise SocketConnectionRefusedError("The table server is busy. Please try again.")
+            if eio_sid not in eio_ip_by_sid:
+                ip_active = (
+                    sum(1 for ip in eio_ip_by_sid.values() if ip == client_ip)
+                    + eio_pending_by_ip[client_ip]
+                    + sum(1 for other_sid, ip in test_socket_ips.items() if other_sid in active_sockets and other_sid != sid and ip == client_ip)
+                )
+                if ip_active >= app.config["MAX_SOCKET_CONNECTIONS_PER_IP"]:
+                    raise SocketConnectionRefusedError("Too many live connections from this network.")
+                test_socket_ips[sid] = client_ip
             active_sockets.add(sid)
         try:
             guard(auth.get("csrf") if isinstance(auth, dict) else None, socket=True)
@@ -1173,15 +1394,19 @@ def create_app(config=None):
         except (PermissionError, AccountsUnavailable):
             with lock:
                 active_sockets.discard(sid)
+                test_socket_ips.pop(sid, None)
             return False
         except BaseException:
             with lock:
                 active_sockets.discard(sid)
+                test_socket_ips.pop(sid, None)
             raise
         with lock:
             if sid not in active_sockets or not socketio.server.manager.is_connected(sid, NAMESPACE):
                 active_sockets.discard(sid)
+                test_socket_ips.pop(sid, None)
                 return False
+            eio_unauthed_deadlines.pop(eio_sid, None)
             socket_actors[sid] = principal
         return True
 
@@ -1189,6 +1414,7 @@ def create_app(config=None):
     def socket_disconnect(reason=None):
         with lock:
             active_sockets.discard(request.sid)
+            test_socket_ips.pop(request.sid, None)
             socket_actors.pop(request.sid, None)
             socket_limits.pop(request.sid, None)
             watched, update = unsubscribe(request.sid)
@@ -1196,6 +1422,11 @@ def create_app(config=None):
         if update is not None:
             announce(*update)
         emit_spectator_deliveries(deliveries)
+
+    def clear_lobby_departure(membership):
+        entry = lobby_departures.pop(membership, None)
+        if entry is not None and empty_lobbies.get(membership[0]) is entry[1]:
+            empty_lobbies.pop(membership[0], None)
 
     def presence(code, pid, away):
         row = db.session.get(Room, code)
@@ -1231,40 +1462,60 @@ def create_app(config=None):
         membership = (code, pid)
         if game and game["phase"] != "finished" or membership in subscriptions.values():
             return
+        clear_lobby_departure(membership)
         marker = object()
-        lobby_departures[membership] = marker
+        deadline = time.monotonic() + LOBBY_RECONNECT_SECONDS
+        lobby_departures[membership] = (deadline, marker)
         if not any(value[0] == code for value in subscriptions.values()):
             empty_lobbies[code] = marker
-        def close_empty():
-            socketio.sleep(LOBBY_RECONNECT_SECONDS)
-            update = None
-            with app.app_context():
-                with lock:
-                    if lobby_departures.get(membership) is not marker:
-                        return
+
+    def process_lobby_departures(now=None):
+        now = time.monotonic() if now is None else now
+        updates = []
+        with app.app_context():
+            with lock:
+                expired = [
+                    (membership, deadline, marker)
+                    for membership, (deadline, marker) in list(lobby_departures.items())
+                    if deadline <= now
+                ]
+                expired.sort(key=lambda item: item[1])
+                for membership, _deadline, marker in expired:
+                    entry = lobby_departures.get(membership)
+                    if entry is None or entry[1] is not marker:
+                        continue
                     lobby_departures.pop(membership, None)
+                    code, pid = membership
                     last_departure = empty_lobbies.get(code) is marker
                     if last_departure:
                         empty_lobbies.pop(code, None)
-                    current = db.session.get(Room, code)
-                    if not current or current.payload["status"] == "closed" or membership in subscriptions.values():
-                        return
-                    data = copy.deepcopy(current.payload)
-                    if data.get("game") and data["game"]["phase"] != "finished":
-                        return
-                    if last_departure and not any(value[0] == code for value in subscriptions.values()):
-                        data.update(status="closed", closedReason="empty")
-                        save(current, data)
-                        update = (code, data["revision"])
-                    else:
-                        player = next((p for p in players(data) if p["id"] == pid and p.get("key") and not p["bot"]), None)
-                        if player:
-                            depart(data, player, "disconnected")
+                    if membership in subscriptions.values():
+                        continue
+                    try:
+                        current = db.session.get(Room, code)
+                        if not current or current.payload["status"] == "closed":
+                            continue
+                        data = copy.deepcopy(current.payload)
+                        if data.get("game") and data["game"]["phase"] != "finished":
+                            continue
+                        if last_departure and not any(value[0] == code for value in subscriptions.values()):
+                            data.update(status="closed", closedReason="empty")
                             save(current, data)
-                            update = (code, data["revision"])
-                if update is not None:
-                    announce(*update)
-        socketio.start_background_task(close_empty)
+                            updates.append((code, data["revision"]))
+                        else:
+                            player = next((p for p in players(data) if p["id"] == pid and p.get("key") and not p["bot"]), None)
+                            if player:
+                                depart(data, player, "disconnected")
+                                save(current, data)
+                                updates.append((code, data["revision"]))
+                    except Exception:
+                        db.session.rollback()
+                        app.logger.exception("Lobby disconnect cleanup failed for table %s", code)
+        for room_code, revision in updates:
+            announce(room_code, revision)
+        return len(updates)
+
+    app.extensions["process_lobby_departures"] = process_lobby_departures
 
     @socketio.on("handandfoot:subscribe", namespace=NAMESPACE)
     def subscribe(values):
@@ -1344,7 +1595,7 @@ def create_app(config=None):
                             schedule_lobby_disconnect(*previous)
                     subscriptions[request.sid] = subscription
                     empty_lobbies.pop(row.code, None)
-                    lobby_departures.pop(subscription, None)
+                    clear_lobby_departure(subscription)
                     update = presence(*subscription, away=False)
                     if update is not None:
                         updates.append(update)
@@ -1358,53 +1609,70 @@ def create_app(config=None):
             return {"error": "Join this table first."}
 
     def tick():
+        try:
+            prune_unauthed_sockets()
+        except Exception:
+            app.logger.exception("Idle Engine.IO cleanup failed")
+        try:
+            process_lobby_departures()
+        except Exception:
+            app.logger.exception("Lobby departure cleanup failed")
         with app.app_context():
             now = time.time()
             updates = []
             with lock:
                 db.session.expire_all()
                 if time.monotonic() >= next_storage_cleanup[0]:
-                    cleanup_storage()
+                    try:
+                        cleanup_storage()
+                    except Exception:
+                        db.session.rollback()
+                        app.logger.exception("Hand & Foot storage cleanup failed")
                 for code in tuple(pending_work):
-                    row = db.session.get(Room, code)
-                    if row is None or not needs_work(row.payload, now):
-                        pending_work.discard(code)
-                        continue
-                    data = copy.deepcopy(row.payload)
-                    game = data["game"]
-                    data.pop("inactivity", None)
-                    changed = data != row.payload
-                    bot_seat = pending_bot_seat(game)
-                    if bot_seat is not None:
-                        player = game["players"][bot_seat]
-                        view = engine.project(game, player["id"]) | {"viewerId": player["id"]}
-                        try:
-                            if game["phase"] == "scoring":
-                                pile = scoring.auto_choice(game, player["team"])
-                                move = {"type": "score_pay", "pileId": pile} if pile else {"type": "score_confirm"}
-                            else:
-                                move = bots.decide(view, player.get("botDifficulty", data.get("botDifficulty", bots.DEFAULT_DIFFICULTY)))
-                            data["game"] = engine.apply(game, bot_seat, move)
-                            changed = True
-                        except ValueError:
-                            app.logger.exception("Bot move rejected in table %s", row.code)
-                            fallback = _bot_fallback_move(game, bot_seat)
+                    try:
+                        row = db.session.get(Room, code)
+                        if row is None or not needs_work(row.payload, now):
+                            pending_work.discard(code)
+                            continue
+                        data = copy.deepcopy(row.payload)
+                        game = data["game"]
+                        data.pop("inactivity", None)
+                        changed = data != row.payload
+                        bot_seat = pending_bot_seat(game)
+                        if bot_seat is not None:
+                            player = game["players"][bot_seat]
+                            view = engine.project(game, player["id"]) | {"viewerId": player["id"]}
                             try:
-                                if fallback is None:
-                                    raise ValueError("No legal fallback move available.")
-                                data["game"] = engine.apply(game, bot_seat, fallback)
+                                if game["phase"] == "scoring":
+                                    pile = scoring.auto_choice(game, player["team"])
+                                    move = {"type": "score_pay", "pileId": pile} if pile else {"type": "score_confirm"}
+                                else:
+                                    move = bots.decide(view, player.get("botDifficulty", data.get("botDifficulty", bots.DEFAULT_DIFFICULTY)))
+                                data["game"] = engine.apply(game, bot_seat, move)
                                 changed = True
                             except ValueError:
-                                app.logger.exception("Bot fallback rejected in table %s; pausing bot worker for room", row.code)
-                                pending_work.discard(code)
-                                continue
-                    elif round_ready(game):
-                        game["dealer"] = (game["dealer"] + 1) % len(game["players"])
-                        engine.deal_round(game)
-                        changed = True
-                    if changed:
-                        save(row, data)
-                        updates.append((row.code, data["revision"]))
+                                app.logger.exception("Bot move rejected in table %s", row.code)
+                                fallback = _bot_fallback_move(game, bot_seat)
+                                try:
+                                    if fallback is None:
+                                        raise ValueError("No legal fallback move available.")
+                                    data["game"] = engine.apply(game, bot_seat, fallback)
+                                    changed = True
+                                except ValueError:
+                                    app.logger.exception("Bot fallback rejected in table %s; pausing bot worker for room", row.code)
+                                    pending_work.discard(code)
+                                    continue
+                        elif round_ready(game):
+                            game["dealer"] = (game["dealer"] + 1) % len(game["players"])
+                            engine.deal_round(game)
+                            changed = True
+                        if changed:
+                            save(row, data)
+                            updates.append((row.code, data["revision"]))
+                    except Exception:
+                        db.session.rollback()
+                        pending_work.discard(code)
+                        app.logger.exception("Bot worker failed in table %s; pausing bot worker for room", code)
             for room_code, revision in updates:
                 announce(room_code, revision)
     app.extensions["tick"] = tick

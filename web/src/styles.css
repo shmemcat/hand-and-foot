@@ -24,6 +24,7 @@
   --primary: #dcaaa2;
   --primary-shadow: #bb827d;
   --secondary: #c7aa6a;
+  --secondary-text: #765716;
   --secondary-shadow: #a48a4e;
   --line: #d1b4bc;
   --surface: #e9d8dc;
@@ -45,6 +46,7 @@
   --muted: #d1b7b6;
   --emblem: #7e5b63;
   --secondary: #b99a5f;
+  --secondary-text: var(--secondary);
   --secondary-shadow: #967840;
   --line: #76545e;
   --surface: #402a33;

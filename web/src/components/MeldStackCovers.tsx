@@ -58,6 +58,10 @@ export function MeldStackCovers({
         const effect = slide?.effect as KeyframeEffect | undefined;
         const frames = effect?.getKeyframes();
         const currentTop = parseFloat(getComputedStyle(top).top) || 0;
+        const rawFrom = parseFloat(String(frames?.[0]?.top ?? currentTop));
+        const rawTo = parseFloat(String(frames?.at(-1)?.top ?? currentTop));
+        const fromTop = Number.isFinite(rawFrom) ? rawFrom : currentTop;
+        const toTop = Number.isFinite(rawTo) ? rawTo : currentTop;
         const zoom = top.offsetWidth
           ? top.getBoundingClientRect().width / top.offsetWidth
           : 1;
@@ -70,14 +74,8 @@ export function MeldStackCovers({
               left: position.left - origin.left,
               top: position.top - origin.top,
             },
-            fromY:
-              (parseFloat(String(frames?.[0]?.top ?? currentTop)) -
-                currentTop) *
-              zoom,
-            toY:
-              (parseFloat(String(frames?.at(-1)?.top ?? currentTop)) -
-                currentTop) *
-              zoom,
+            fromY: (fromTop - currentTop) * zoom,
+            toY: (toTop - currentTop) * zoom,
             duration: Number(effect?.getTiming().duration) || 1,
             elapsed: Number(slide?.currentTime) || 0,
           },
