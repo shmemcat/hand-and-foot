@@ -352,3 +352,16 @@ it("opens mobile expanded-drawer .foot-preview downward above hand cards without
   expect(openRule).toBeTruthy();
   expect(openRule![1]).toContain("transform: translateY(0);");
 });
+
+it("keeps desktop hand dock at fixed height and fits red-three notice inline on the hand-actions row", () => {
+  const boardCss = readCss("game-board.css");
+
+  expect(boardCss).not.toMatch(/minmax\(\s*var\(--table-hand-height\),\s*auto\s*\)/);
+  expect(boardCss).not.toMatch(/\.game-page\s*>\s*\.hand-dock\s*\{[^}]*height:\s*auto;/s);
+  expect(boardCss).toMatch(
+    /\.game-page\s+\.hand-actions\s*>\s*\.red-three-actions\s*\{[^}]*flex:\s*1 1 0;[^}]*margin-top:\s*0;[^}]*text-align:\s*center;/s,
+  );
+  expect(boardCss).toMatch(
+    /\.game-page\s*>\s*\.hand-dock\s*>\s*\.inline-error\s*\{[^}]*position:\s*absolute;/s,
+  );
+});

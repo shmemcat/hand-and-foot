@@ -64,4 +64,68 @@ it("labels the completed round accurately during end-of-round review", () => {
   expect(within(dialog).getAllByText("Round 2")).toHaveLength(
     snapshot.sides.length,
   );
+  const wentOutCards = dialog.querySelectorAll(
+    '.side-result[data-went-out="true"]',
+  );
+  expect(wentOutCards).toHaveLength(1);
+  expect(
+    within(wentOutCards[0] as HTMLElement).getByRole("heading", {
+      name: snapshot.sides[2].name,
+    }),
+  ).toBeTruthy();
+});
+
+it("omits the went-out highlight when no side went out or on final scores", () => {
+  const example = roundRecordExample();
+  const round2 = example.history[1];
+  const noOutSnapshot = {
+    ...example,
+    round: 2,
+    phase: "round_over" as const,
+    history: [
+      example.history[0],
+      {
+        ...round2,
+        reason: "The stock ran out.",
+        scores: round2.scores.map((score) => ({ ...score, goingOut: 0 })),
+      },
+    ],
+  };
+
+  const { rerender } = render(
+    <RoundScoreSheet
+      snapshot={noOutSnapshot}
+      review={true}
+      onClose={vi.fn()}
+      onContinue={vi.fn()}
+      onLeave={vi.fn()}
+    />,
+  );
+
+  expect(
+    screen
+      .getByRole("dialog", { name: "Score sheet" })
+      .querySelectorAll('.side-result[data-went-out="true"]'),
+  ).toHaveLength(0);
+
+  rerender(
+    <RoundScoreSheet
+      snapshot={{
+        ...example,
+        round: 3,
+        phase: "finished",
+        winners: [0],
+      }}
+      review={true}
+      onClose={vi.fn()}
+      onContinue={vi.fn()}
+      onLeave={vi.fn()}
+    />,
+  );
+
+  expect(
+    screen
+      .getByRole("dialog", { name: "Score sheet" })
+      .querySelectorAll('.side-result[data-went-out="true"]'),
+  ).toHaveLength(0);
 });

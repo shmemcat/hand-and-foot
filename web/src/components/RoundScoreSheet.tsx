@@ -156,8 +156,13 @@ export function RoundScoreSheet({
           const result = latest?.scores.find(
             (score) => score.team === item.id,
           );
+          const wentOut = !finished && (result?.goingOut ?? 0) > 0;
           return (
-            <div className="side-result" key={item.id}>
+            <div
+              className="side-result"
+              data-went-out={wentOut ? "true" : undefined}
+              key={item.id}
+            >
               <h3 className="score-player-name">
                 <ProfileIcon {...sideIcon(item.id)} />
                 <span>{item.name}</span>

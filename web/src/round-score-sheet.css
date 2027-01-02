@@ -25,6 +25,12 @@
 .round-breakdown .score-player-name {
   justify-content: center;
 }
+.round-score-sheet .side-result {
+  border: 2px solid transparent;
+}
+.round-score-sheet .side-result[data-went-out="true"] {
+  border-color: var(--secondary);
+}
 .round-score-sheet .side-result dl > .round-total {
   padding: 12px 0;
 }

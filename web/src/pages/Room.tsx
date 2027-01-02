@@ -2328,6 +2328,15 @@ export function Room() {
                           "Select cards to play"
                         )}
                       </span>
+                      {!mobileGame &&
+                        selectedRed &&
+                        !pickup &&
+                        !ownSide.opened && (
+                          <span className="red-three-actions">
+                            Complete your side’s opening meld to lay down red
+                            threes.
+                          </span>
+                        )}
                       <DrawFirstHint
                         blocked={pickupStagingLocked || needsSecondDraw}
                         label="Stage meld"
@@ -2397,7 +2406,7 @@ export function Room() {
                         </button>
                       </DrawFirstHint>
                     </div>
-                    {selectedRed && !pickup && !ownSide.opened && (
+                    {mobileGame && selectedRed && !pickup && !ownSide.opened && (
                       <div className="red-three-actions">
                         <span>
                           Complete your side’s opening meld to lay down red

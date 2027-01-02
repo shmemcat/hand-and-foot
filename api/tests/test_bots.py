@@ -2112,6 +2112,46 @@ def test_hard_holds_lone_red_three_early_until_approaching_foot_or_threat_rises(
 
 
 @pytest.mark.parametrize("difficulty", bots.DIFFICULTIES)
+def test_bots_preserve_five_and_six_naturals_in_hand_clean_instead_of_dirtying(difficulty):
+    # Opened with 6 naturals + 1 wild in hand: lay down 6 clean and keep the wild.
+    six = rig()
+    six["sides"][0]["opened"] = True
+    two = take(six, "2")
+    six["players"][0]["hand"] = take(six, "7", 6) + two + take(six, "4") + take(six, "5")
+    cmd = bots.decide(view(six), difficulty)
+    assert cmd["type"] == "meld"
+    res = engine.apply(six, 0, cmd)
+    sevens = next(m for m in res["sides"][0]["melds"] if m["rank"] == "7")
+    assert len(sevens["cardIds"]) == 6 and not sevens["dirty"]
+    assert two[0] in res["players"][0]["hand"]
+
+    # Opened with 5 naturals + 2 wilds and 0 clean books: keep the 5 naturals clean.
+    five = rig()
+    five["sides"][0]["opened"] = True
+    twos = take(five, "2", 2)
+    five["players"][0]["hand"] = take(five, "7", 5) + twos + take(five, "4") + take(five, "5")
+    cmd5 = bots.decide(view(five), difficulty)
+    assert cmd5["type"] == "meld"
+    res5 = engine.apply(five, 0, cmd5)
+    sevens5 = next(m for m in res5["sides"][0]["melds"] if m["rank"] == "7")
+    assert len(sevens5["cardIds"]) == 5 and not sevens5["dirty"]
+    assert set(twos).issubset(res5["players"][0]["hand"])
+
+    if difficulty != "easy":
+        # Unopened with 6 naturals + 1 wild + another opening set: open cleanly and save the wild.
+        opening = rig()
+        two_open = take(opening, "2")
+        opening["players"][0]["hand"] = take(opening, "7", 6) + two_open + take(opening, "K", 3) + take(opening, "4")
+        cmd_open = bots.decide(view(opening), difficulty)
+        assert cmd_open["type"] == "meld"
+        res_open = engine.apply(opening, 0, cmd_open)
+        sevens_open = next(m for m in res_open["sides"][0]["melds"] if m["rank"] == "7")
+        assert len(sevens_open["cardIds"]) == 6 and not sevens_open["dirty"]
+        if difficulty == "hard":
+            assert two_open[0] in res_open["players"][0]["hand"]
+
+
+@pytest.mark.parametrize("difficulty", bots.DIFFICULTIES)
 def test_all_levels_are_deterministic_private_and_do_not_mutate_the_view(difficulty):
     game = chosen(fresh())
     seat = game["actor"]
