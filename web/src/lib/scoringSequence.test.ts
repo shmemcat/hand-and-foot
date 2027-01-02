@@ -149,6 +149,111 @@ describe("physical end-of-round score count", () => {
     expect(beats.at(-1)!.base).toBe(2200);
     expect(beats.at(-1)!.base + beats.at(-1)!.cardValue).toBe(2485);
   });
+  it.each([
+    undefined,
+    { pileIds: ["open-kings", "open-eights"], complete: true },
+    { pileIds: ["open-kings"], complete: true },
+    { pileIds: ["open-eights"], complete: true },
+  ])(
+    "prioritizes matching point values across open piles instead of taking five from a king (%j)",
+    (settlement) => {
+      const typical = SCORING_SCENARIOS[0];
+      const kingMeld = {
+        ...typical.melds.find((meld) => meld.id === "tens")!,
+        id: "open-kings",
+        rank: "K",
+        cards: typical.melds
+          .find((meld) => meld.id === "kings")!
+          .cards.slice(0, 3),
+      };
+      const eightMeld = {
+        ...typical.melds.find((meld) => meld.id === "fives")!,
+        id: "open-eights",
+        rank: "8",
+        cards: typical.melds
+          .find((meld) => meld.id === "sevens")!
+          .cards.slice(0, 3)
+          .map((card, index) => ({ ...card, id: `open-eight-${index}`, rank: "8" })),
+      };
+      const hand = [
+        typical.hand.find((card) => card.rank === "K")!,
+        typical.hand.find((card) => card.rank === "4")!,
+      ];
+      const beats = scoringSequence(
+        {
+          ...typical,
+          hand,
+          foot: [],
+          reds: [],
+          melds: [kingMeld, eightMeld],
+        },
+        settlement,
+      );
+      const pairs = beats.filter((beat) => beat.kind === "pair");
+      expect(pairs).toHaveLength(2);
+      const kingTable = pairs[0].transfers.find(
+        (move) => move.source === "table",
+      )!.card;
+      const fiveTable = pairs[1].transfers.find(
+        (move) => move.source === "table",
+      )!.card;
+      expect(kingTable.value).toBe(10);
+      expect(fiveTable.value).toBe(5);
+      expect(
+        beats.every((beat) => scoringHeldCards(beat).length === 0),
+      ).toBe(true);
+      expect(beats.at(-1)!.cardValue).toBe(30);
+    },
+  );
+  it("matches exact card values inside a broken mixed pile during live settlement", () => {
+    const typical = SCORING_SCENARIOS[0];
+    const queens = typical.melds.find((meld) => meld.id === "queens")!;
+    const joker = typical.foot.find((card) => card.rank === "Joker")!;
+    const ace = typical.hand.find((card) => card.rank === "A")!;
+    const beats = scoringSequence(
+      {
+        ...typical,
+        hand: [ace, joker],
+        foot: [],
+        reds: [],
+        melds: [queens],
+      },
+      { pileIds: ["queens"], complete: true },
+    );
+    const pairs = beats.filter((beat) => beat.kind === "pair");
+    expect(pairs).toHaveLength(2);
+    expect(
+      pairs[0].transfers.find((move) => move.source === "table")!.card.value,
+    ).toBe(20);
+    expect(
+      pairs[1].transfers.find((move) => move.source === "table")!.card.value,
+    ).toBe(50);
+    expect(beats.every((beat) => scoringHeldCards(beat).length === 0)).toBe(
+      true,
+    );
+  });
+  it("breaks an equal-bonus book with matching five-point cards before splitting kings", () => {
+    const typical = SCORING_SCENARIOS[0];
+    const kings = typical.melds.find((meld) => meld.id === "kings")!;
+    const sevens = typical.melds.find((meld) => meld.id === "sevens")!;
+    const four = typical.hand.find((card) => card.rank === "4")!;
+    const beats = scoringSequence({
+      ...typical,
+      hand: [four],
+      foot: [],
+      reds: [],
+      melds: [kings, sevens],
+    });
+    const broken = beats.find((beat) => beat.kind === "break")!;
+    expect(broken.activePile).toBe("sevens");
+    const pair = beats.find((beat) => beat.kind === "pair")!;
+    expect(
+      pair.transfers.find((move) => move.source === "table")!.card.value,
+    ).toBe(5);
+    expect(beats.every((beat) => scoringHeldCards(beat).length === 0)).toBe(
+      true,
+    );
+  });
   it("uses accepted qualified reds without reviving the bonus or adding a penalty", () => {
     const scenario = SCORING_SCENARIOS.find(
       (item) => item.id === "ace-vs-reds",

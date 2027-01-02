@@ -65,6 +65,47 @@ def options(game, team):
     return choices
 
 
+def _card_match_rank(value, needed):
+    if value == needed:
+        return (0, 0)
+    if value < needed:
+        return (1, needed - value)
+    return (2, value - needed)
+
+
+def _choice_cards(game, choice):
+    return [(card_id, 5 if choice["redThree"] else game["cards"][card_id]["value"]) for card_id in choice["cardIds"]]
+
+
+def _select_pile_cards(cards, remaining):
+    """Spend cards from a pool by prioritizing exact point matches before splitting."""
+    pool = list(cards)
+    chosen = []
+    left = remaining
+    split_remainder = 0
+    while left > 0 and pool:
+        best_index = min(
+            range(len(pool)),
+            key=lambda index: (*_card_match_rank(pool[index][1], left), pool[index][0]),
+        )
+        card_id, value = pool.pop(best_index)
+        payment = min(left, value)
+        left -= payment
+        if payment < value:
+            split_remainder = value - payment
+        chosen.append((card_id, payment))
+    return chosen, left, split_remainder
+
+
+def _plan_rank(game, choice_map, plan, covered, target):
+    cost, ids = plan
+    if covered < target:
+        return (cost, len(ids), 0, 0, 0)
+    cards = [card for pile_id in ids for card in _choice_cards(game, choice_map[pile_id])]
+    chosen, _, split_remainder = _select_pile_cards(cards, target)
+    return (cost, len(ids), int(split_remainder > 0), split_remainder, len(chosen))
+
+
 def pay(game, team, pile_id):
     review = game["scoring"]["sides"][team]
     option = next((choice for choice in options(game, team) if choice["id"] == pile_id), None)
@@ -73,12 +114,11 @@ def pay(game, team, pile_id):
     review["usedPiles"].append(pile_id)
     if option["bonusAtRisk"] and not option["redThree"]:
         review["broken"].append(pile_id)
-    # Use the smallest card values first. A partly spent final card cannot retain
-    # its book bonus, but its unspent points remain in the arithmetic total.
-    for card_id in sorted(option["cardIds"], key=lambda i: (5 if option["redThree"] else game["cards"][i]["value"], i)):
-        if review["remaining"] <= 0:
-            break
-        payment = min(review["remaining"], 5 if option["redThree"] else game["cards"][card_id]["value"])
+    # Prioritize cards whose point values match the remaining debt before splitting
+    # a larger card. A partly spent final card cannot retain its book bonus, but
+    # its unspent points remain in the arithmetic total.
+    chosen, _, _ = _select_pile_cards(_choice_cards(game, option), review["remaining"])
+    for card_id, payment in chosen:
         review["remaining"] -= payment
         review["canceled"].append(card_id)
         if option["redThree"]:
@@ -154,14 +194,19 @@ def auto_choice(game, team):
     choices = options(game, team)
     if not choices:
         return None
+    remaining = game["scoring"]["sides"][team]["remaining"]
     free = [choice for choice in choices if choice["bonusAtRisk"] == 0]
     if free:
-        return max(free, key=lambda choice: choice["points"])["id"]
-    remaining = game["scoring"]["sides"][team]["remaining"]
+        def free_rank(choice):
+            chosen, leftover, split_remainder = _select_pile_cards(_choice_cards(game, choice), remaining)
+            return (int(split_remainder > 0), split_remainder, leftover, len(chosen), -choice["points"], choice["id"])
+        return min(free, key=free_rank)["id"]
     target = min(remaining, sum(choice["points"] for choice in choices))
+    choice_map = {choice["id"]: choice for choice in choices}
     # Ordinary card values minus debt are fixed regardless of payment order.
     # Compare all books, flushes, and qualified reds together to lose the least
-    # bonus while covering the full debt (or all available table points).
+    # bonus while covering the full debt (or all available table points), and
+    # prefer plans whose card values match cleanly on equal bonus loss.
     plans = {0: (0, [])}
     for choice in choices:
         risk = choice["bonusAtRisk"]
@@ -169,7 +214,7 @@ def auto_choice(game, team):
             next_covered = min(target, covered + choice["points"])
             candidate = (cost + risk, [*ids, choice["id"]])
             existing = plans.get(next_covered)
-            if existing is None or (candidate[0], len(candidate[1])) < (existing[0], len(existing[1])):
+            if existing is None or _plan_rank(game, choice_map, candidate, next_covered, target) < _plan_rank(game, choice_map, existing, next_covered, target):
                 plans[next_covered] = candidate
     return plans[target][1][0]
 

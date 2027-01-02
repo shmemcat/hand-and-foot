@@ -967,6 +967,58 @@ def test_auto_cover_uses_open_piles_then_dirty_books_and_preserves_clean_when_po
     assert scoring.project_review(game, 0)["score"]["books"] == clean["bonus"]
 
 
+def test_auto_choice_prefers_five_point_open_pile_over_kings_for_five_point_debt():
+    game = rig()
+    kings = take(game, "K", 3)
+    eights = take(game, "8", 3)
+    game["sides"][0]["melds"].append({"id": "open-kings", "creator": "0", "kind": "set", "cardIds": kings, **meld_details([game["cards"][i] for i in kings])})
+    game["sides"][0]["melds"].append({"id": "open-eights", "creator": "0", "kind": "set", "cardIds": eights, **meld_details([game["cards"][i] for i in eights])})
+    game["players"][0]["hand"] = take(game, "4", 1)
+    engine.finish_round(game, None, "Test 5pt match")
+    assert scoring.auto_choice(game, 0) == "open-eights"
+    game = engine.apply(game, 0, {"type": "score_auto"})
+    review = game["scoring"]["sides"][0]
+    assert review["usedPiles"] == ["open-eights"]
+    assert len(review["canceled"]) == 1
+    assert game["cards"][review["canceled"][0]]["value"] == 5
+
+
+def test_auto_choice_prefers_matching_point_values_among_equal_bonus_books():
+    for hand_rank, expected_rank in [("4", "8"), ("K", "K")]:
+        game = rig()
+        clean_kings = book(game, "K")
+        clean_eights = book(game, "8")
+        game["players"][0]["hand"] = take(game, hand_rank, 1)
+        engine.finish_round(game, None, "Test equal-bonus book tie")
+        expected_id = clean_eights["id"] if expected_rank == "8" else clean_kings["id"]
+        assert scoring.auto_choice(game, 0) == expected_id
+        game = engine.apply(game, 0, {"type": "score_auto"})
+        assert game["scoring"]["sides"][0]["broken"] == [expected_id]
+
+
+def test_auto_choice_still_prefers_lower_bonus_loss_over_exact_card_match():
+    game = rig()
+    dirty_kings = book(game, "K", dirty=True)
+    book(game, "8")
+    game["players"][0]["hand"] = take(game, "4", 1)
+    engine.finish_round(game, None, "Test bonus priority")
+    assert scoring.auto_choice(game, 0) == dirty_kings["id"]
+    game = engine.apply(game, 0, {"type": "score_auto"})
+    assert game["scoring"]["sides"][0]["broken"] == [dirty_kings["id"]]
+
+
+def test_pay_prioritizes_matching_card_values_within_mixed_pile():
+    for hand_rank, expected_values in [("A", [20]), ("Joker", [50]), ("K", [10])]:
+        game = rig()
+        ids = take(game, "Q", 4) + take(game, "2", 2) + take(game, "Joker", 1)
+        game["sides"][0]["melds"].append({"id": "dirty-queens", "creator": "0", "kind": "set", "cardIds": ids, **meld_details([game["cards"][i] for i in ids])})
+        game["players"][0]["hand"] = take(game, hand_rank, 1)
+        engine.finish_round(game, None, "Test mixed pile match")
+        game = engine.apply(game, 0, {"type": "score_pay", "pileId": "dirty-queens"})
+        canceled_values = [game["cards"][cid]["value"] for cid in game["scoring"]["sides"][0]["canceled"]]
+        assert canceled_values == expected_values
+
+
 @pytest.mark.parametrize("red_count", [0, 2, 3])
 @pytest.mark.parametrize("debt", [5, 120, 400])
 def test_automatic_scoring_matches_the_best_legal_payment_order(red_count, debt):

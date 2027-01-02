@@ -72,6 +72,21 @@ def _red_danger(view, player):
     return False
 
 
+def _table_threat(view, player):
+    """Public going-out threat level from 0 (early/safe) to 4 (imminent)."""
+    if _imminent_end(view, player):
+        return 4
+    if _urgent(view, player):
+        return 3
+    if _red_danger(view, player):
+        return 2
+    if any(p["inFoot"] for p in view["players"] if p["id"] != player["id"]):
+        return 1
+    if view["stockCount"] <= view.get("drawCount", 2) * len(view["players"]) * 4:
+        return 1
+    return 0
+
+
 def choose_pile(view):
     previews = view["footPreview"]
 
@@ -191,6 +206,9 @@ def _simple_plan_melds(view):
         if card["rank"] in [*RANKS, "2"]:
             by_rank[card["rank"]].append(card)
     for rank, candidates in sorted(by_rank.items(), key=lambda item: (-len(item[1]), item[0])):
+        if (rank == "2" and side["opened"] and not urgent and len(candidates) < 5
+                and len(remaining) - len(candidates) > (1 if not player["inFoot"] else (1 if has_clean and has_dirty else 99))):
+            continue
         naturals = [card for card in candidates if card["id"] in remaining]
         cards = add_wilds(naturals[:7], rank)
         if player["inFoot"] and has_clean:
@@ -268,12 +286,14 @@ def _eval_meld_group(side, player, difficulty, cards, *, target=None, kind="set"
             2 * c["value"] + (10 if difficulty == "hard" else 5)
             for c in cards if c["wild"] and c["rank"] != details["rank"] and c["id"] != pickup
         )
-        # On Hard, starting a small pile of 2s burns scarce wildcards that
-        # are usually stronger finishing dirty books unless we have 5+ twos
-        # or need the points to open.
-        if (difficulty == "hard" and not target and kind == "set"
-                and details["rank"] == "2" and side["opened"] and len(cards) < 5 and not urgent):
-            quality -= 45 * len(cards)
+        # Starting a small pile of 2s (<5 cards) burns scarce wildcards that
+        # are much stronger finishing dirty books (especially with 0 dirty
+        # books). Keep this active on opening turns too so a 2s pile is only
+        # used when no better opening exists, or on the finish pass when it is
+        # the only way to enter the foot or go out.
+        if not target and kind == "set" and details["rank"] == "2" and len(cards) < 5 and not urgent and not finish:
+            per_two = (68 if not side["dirty"] else 52) if difficulty == "hard" else (68 if not side["dirty"] else 45)
+            quality -= per_two * len(cards)
     # Protect 6-card clean books and any incomplete clean pile (or new set)
     # that can already be sealed clean from hand whenever the round is not
     # urgent or going out in the foot (even after our side already has a
@@ -520,9 +540,11 @@ def _search_plan_details(view, difficulty, pickup=None, *, finish=False):
     # mask, groups, opening points, quality, clean book, dirty book, clean books added
     beam = [(0, [], 0, 0, bool(side["clean"]), bool(side["dirty"]), 0)]
     width = 28 if difficulty == "hard" else 10
-    urgent_plan = _urgent(view, player)
-    if difficulty != "hard" or urgent_plan or finish or (player["inFoot"] and side["clean"] and side["dirty"]):
+    threat = _table_threat(view, player)
+    if difficulty != "hard" or threat >= 3 or finish or (player["inFoot"] and side["clean"] and side["dirty"]):
         idle_wild = 0
+    elif threat == 2:
+        idle_wild = 15
     else:
         idle_wild = 35
 
@@ -722,6 +744,9 @@ def _can_finish_upgrade(view, player, side, *, extra_card=None):
     if player["inFoot"]:
         counts = Counter(c["rank"] for c in cards if c["rank"] not in ("3", "Joker"))
         return any(n >= 5 for n in counts.values())
+    # Allow a small 2s pile on the finish pass if it is the only way to enter the foot.
+    if len(cards) <= 5 and sum(c["rank"] == "2" for c in cards) >= 3:
+        return True
     return False
 
 
@@ -861,17 +886,28 @@ def _decide_red_three(view, difficulty, player, side):
     # 6. Decide whether to hold unexposed red threes or replace now before melding.
     if difficulty == "easy":
         hold = len(red) >= 2 and len(non_red) >= 3 and not (player["inFoot"] and side["clean"] and side["dirty"])
-    elif difficulty == "medium":
-        hold = exposed + len(red) >= 2 and len(non_red) >= (3 if (player["inFoot"] and side["clean"] and side["dirty"]) else 2)
     else:
-        # Hard: hold 2+ reds (or 1 + visible footTop red) while safe and not
-        # blocking foot entry/going out. Replace a lone red immediately before
-        # melding so the free replacement card accelerates books and avoids
-        # getting trapped with -300 debt at round end.
-        if exposed + len(red) >= 2 or (foot_top_red and len(red) == 1):
-            hold = len(non_red) >= (3 if (player["inFoot"] and side["clean"] and side["dirty"]) else 2)
+        threat = _table_threat(view, player)
+        if difficulty == "medium":
+            if exposed + len(red) >= 2:
+                hold = len(non_red) >= (3 if (player["inFoot"] and side["clean"] and side["dirty"]) else 2)
+            elif threat == 0 and not player["inFoot"]:
+                hold = side["opened"] and len(non_red) >= 6
+            else:
+                hold = False
         else:
-            hold = False
+            # Hard: weigh red-three holding against going-out threat and foot distance.
+            # Hold 2+ combined reds (or 1 + visible footTop red) through threat 0-1
+            # until blocked by foot entry/going out. Hold a lone red once opened while
+            # nobody else is in their foot (threat 0) and we are still ~2+ turns from
+            # our foot (5+ non-red cards), then replace before melding once closer or
+            # once table threat rises.
+            if exposed + len(red) >= 2 or (foot_top_red and len(red) == 1):
+                hold = len(non_red) >= (3 if (player["inFoot"] and side["clean"] and side["dirty"]) else 2)
+            elif threat == 0 and not player["inFoot"]:
+                hold = side["opened"] and len(non_red) >= 5
+            else:
+                hold = False
 
     if hold:
         return None

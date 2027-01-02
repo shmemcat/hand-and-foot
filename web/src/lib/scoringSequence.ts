@@ -73,7 +73,29 @@ export function scoringHeldCards(beat: ScoreBeat): Card[] {
   ];
 }
 
-/** A supplied settlement follows accepted server pile order and card order exactly. */
+const cardMatchTier = (value: number, needed: number) =>
+  value === needed ? 0 : value < needed ? 1 : 2;
+
+const compareTableCards = (
+  a: { face: Card; pile: string },
+  b: { face: Card; pile: string },
+  needed: number,
+  tableValue: (face: Card) => number,
+) => {
+  const aValue = tableValue(a.face);
+  const bValue = tableValue(b.face);
+  const tierDiff =
+    cardMatchTier(aValue, needed) - cardMatchTier(bValue, needed);
+  if (tierDiff) return tierDiff;
+  const gapDiff = Math.abs(aValue - needed) - Math.abs(bValue - needed);
+  if (gapDiff) return gapDiff;
+  const aPartial = Number(aValue < rawCardValue(a.face));
+  const bPartial = Number(bValue < rawCardValue(b.face));
+  if (aPartial !== bPartial) return bPartial - aPartial;
+  return a.face.id.localeCompare(b.face.id);
+};
+
+/** A supplied settlement follows accepted server bonus-break order while matching card values cleanly. */
 export function scoringSequence(
   scenario: ScoringScenario,
   settlement?: {
@@ -134,24 +156,87 @@ export function scoringSequence(
         cards: meld.cards.filter((face) => !ids.has(face.id)),
       }))
       .filter((meld) => meld.cards.length);
+  const paymentFit = (cards: Card[], target: number) => {
+    const pool = cards.map((face) => ({
+      id: face.id,
+      value: tableValue(face),
+    }));
+    let left = target;
+    let splitRemainder = 0;
+    let used = 0;
+    while (left > 0 && pool.length) {
+      let best = 0;
+      for (let index = 1; index < pool.length; index++) {
+        const current = pool[index];
+        const chosen = pool[best];
+        const tierDiff =
+          cardMatchTier(current.value, left) -
+          cardMatchTier(chosen.value, left);
+        if (
+          tierDiff < 0 ||
+          (tierDiff === 0 &&
+            (Math.abs(current.value - left) < Math.abs(chosen.value - left) ||
+              (Math.abs(current.value - left) ===
+                Math.abs(chosen.value - left) &&
+                current.id.localeCompare(chosen.id) < 0)))
+        )
+          best = index;
+      }
+      const [{ value }] = pool.splice(best, 1);
+      const payment = Math.min(left, value);
+      left -= payment;
+      if (payment < value) splitRemainder = value - payment;
+      used++;
+    }
+    return { split: Number(splitRemainder > 0), splitRemainder, used };
+  };
   const automaticBonusPile = () => {
     const choices = state.melds
       .filter((meld) => meld.complete)
       .map((meld) => ({
         id: meld.id,
+        cards: meld.cards,
         points: meld.cards.reduce((sum, face) => sum + tableValue(face), 0),
         bonus: meld.bonus,
       }));
     if (state.reds.length)
       choices.push({
         id: "reds",
+        cards: state.reds,
         points: state.reds.length * 5,
         bonus: state.redsQualified ? scenario.reds.length * 300 : 0,
       });
+    const choiceMap = new Map(choices.map((choice) => [choice.id, choice]));
     const target = Math.min(
       state.remaining,
       choices.reduce((sum, choice) => sum + choice.points, 0),
     );
+    const planBetter = (
+      candidate: { cost: number; ids: string[] },
+      previous: { cost: number; ids: string[] },
+      covered: number,
+    ) => {
+      if (candidate.cost !== previous.cost)
+        return candidate.cost < previous.cost;
+      if (candidate.ids.length !== previous.ids.length)
+        return candidate.ids.length < previous.ids.length;
+      if (covered < target) return false;
+      const candidateFit = paymentFit(
+        candidate.ids.flatMap((id) => choiceMap.get(id)?.cards ?? []),
+        target,
+      );
+      const previousFit = paymentFit(
+        previous.ids.flatMap((id) => choiceMap.get(id)?.cards ?? []),
+        target,
+      );
+      return (
+        candidateFit.split < previousFit.split ||
+        (candidateFit.split === previousFit.split &&
+          (candidateFit.splitRemainder < previousFit.splitRemainder ||
+            (candidateFit.splitRemainder === previousFit.splitRemainder &&
+              candidateFit.used < previousFit.used)))
+      );
+    };
     const plans = new Map<number, { cost: number; ids: string[] }>([
       [0, { cost: 0, ids: [] }],
     ]);
@@ -163,12 +248,7 @@ export function scoringSequence(
           ids: [...plan.ids, choice.id],
         };
         const previous = plans.get(next);
-        if (
-          !previous ||
-          candidate.cost < previous.cost ||
-          (candidate.cost === previous.cost &&
-            candidate.ids.length < previous.ids.length)
-        )
+        if (!previous || planBetter(candidate, previous, next))
           plans.set(next, candidate);
       }
     return plans.get(target)?.ids[0];
@@ -203,25 +283,61 @@ export function scoringSequence(
   for (const handCard of [...state.hand]) {
     while (state.hand.some((face) => face.id === handCard.id)) {
       const needed = handValue(handCard);
-      const acceptedPile = settlement?.pileIds.find((id) =>
-        id.startsWith("reds:")
-          ? state.reds.length > 0
-          : state.melds.some((meld) => meld.id === id && meld.cards.length > 0),
-      );
+      const remainingIds = settlement
+        ? settlement.pileIds.filter((id) =>
+            id.startsWith("reds:")
+              ? state.reds.length > 0
+              : state.melds.some(
+                  (meld) => meld.id === id && meld.cards.length > 0,
+                ),
+          )
+        : [];
+      const acceptedPile = remainingIds[0];
       const acceptedBook = state.melds.find((meld) => meld.id === acceptedPile);
-      let available = state.melds
-        .filter((meld) => !meld.complete)
-        .flatMap((meld) => meld.cards.map((face) => ({ face, pile: meld.id })));
-      if (settlement)
-        available =
-          acceptedBook && !acceptedBook.complete
-            ? acceptedBook.cards.map((face) => ({
-                face,
-                pile: acceptedBook.id,
-              }))
-            : [];
-      else if (state.redsBroken && state.reds.length)
-        available = state.reds.map((face) => ({ face, pile: "reds" }));
+      let available: { face: Card; pile: string }[] = [];
+      if (settlement) {
+        const isIntactBonus = (id: string) =>
+          id.startsWith("reds:")
+            ? state.redsQualified && !state.redsBroken
+            : Boolean(state.melds.find((meld) => meld.id === id)?.complete);
+        const nextBonusIndex = remainingIds.findIndex(isIntactBonus);
+        const openIds =
+          nextBonusIndex === -1
+            ? remainingIds
+            : remainingIds.slice(0, nextBonusIndex);
+        for (const id of openIds) {
+          if (id.startsWith("reds:")) {
+            available.push(
+              ...state.reds.map((face) => ({ face, pile: "reds" })),
+            );
+          } else {
+            const meld = state.melds.find((item) => item.id === id);
+            if (meld && !meld.complete)
+              available.push(
+                ...meld.cards.map((face) => ({ face, pile: meld.id })),
+              );
+          }
+        }
+        if (settlement.complete && nextBonusIndex === -1) {
+          const included = new Set(openIds);
+          for (const meld of state.melds) {
+            if (!meld.complete && !included.has(meld.id))
+              available.push(
+                ...meld.cards.map((face) => ({ face, pile: meld.id })),
+              );
+          }
+        }
+      } else {
+        available = state.melds
+          .filter((meld) => !meld.complete)
+          .flatMap((meld) =>
+            meld.cards.map((face) => ({ face, pile: meld.id })),
+          );
+        if (state.redsBroken && state.reds.length)
+          available.push(
+            ...state.reds.map((face) => ({ face, pile: "reds" })),
+          );
+      }
       if (!available.length) {
         const automaticPile = settlement ? undefined : automaticBonusPile();
         const book = settlement
@@ -286,16 +402,7 @@ export function scoringSequence(
         });
         continue;
       }
-      available.sort(
-        settlement
-          ? (a, b) =>
-              tableValue(a.face) - tableValue(b.face) ||
-              a.face.id.localeCompare(b.face.id)
-          : (a, b) =>
-              Math.abs(tableValue(a.face) - needed) -
-                Math.abs(tableValue(b.face) - needed) ||
-              a.face.id.localeCompare(b.face.id),
-      );
+      available.sort((a, b) => compareTableCards(a, b, needed, tableValue));
       const { face: tableCard, pile: pileId } = available[0];
       if (pileId === "reds" && state.redsQualified && !state.redsBroken)
         add({

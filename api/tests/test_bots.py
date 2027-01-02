@@ -2031,6 +2031,87 @@ def test_zero_wild_in_foot_pickup_go_out_completes_dirty_book_over_six_card_run(
 
 
 @pytest.mark.parametrize("difficulty", bots.DIFFICULTIES)
+def test_bots_avoid_small_twos_pile_mid_round_except_for_foot_entry_or_going_out(difficulty):
+    # Opened with 0 dirty books and extra cards: do NOT sink three 2s into a 3/7 pile of 2s.
+    mid = rig()
+    mid["sides"][0]["opened"] = True
+    pile(mid, "Q", 3, dirty=True)
+    pile(mid, "10", 6)
+    pile(mid, "6", 3)
+    pile(mid, "5", 3)
+    mid["players"][0]["hand"] = take(mid, "2", 3) + take(mid, "4") + take(mid, "7")
+    mid_cmd = bots.decide(view(mid), difficulty)
+    if mid_cmd["type"] == "meld":
+        res = engine.apply(mid, 0, mid_cmd)
+        assert not any(m["rank"] == "2" for m in res["sides"][0]["melds"])
+
+    # Unopened with another valid opening: do NOT tack on an extra 3/7 pile of 2s.
+    opening = rig()
+    opening["players"][0]["hand"] = take(opening, "10", 3) + take(opening, "8", 3) + take(opening, "2", 3) + take(opening, "4")
+    open_cmd = bots.decide(view(opening), difficulty)
+    assert open_cmd["type"] == "meld"
+    open_res = engine.apply(opening, 0, open_cmd)
+    assert not any(m["rank"] == "2" for m in open_res["sides"][0]["melds"])
+
+    # Exception 1: [2, 2, 2, 4] in hand — playing the clean of 2s is the only way into the foot!
+    foot = rig()
+    foot["sides"][0]["opened"] = True
+    foot["players"][0]["hand"] = take(foot, "2", 3) + take(foot, "4")
+    foot["players"][0]["foot"] = take(foot, "6", 11)
+    foot_cmd = bots.decide(view(foot), difficulty)
+    assert foot_cmd["type"] == "meld"
+    after_meld = engine.apply(foot, 0, foot_cmd)
+    assert len(after_meld["players"][0]["hand"]) == 1
+    after_discard = engine.apply(after_meld, 0, bots.decide(view(after_meld), difficulty))
+    assert after_discard["players"][0]["inFoot"]
+
+    # Exception 2: [2, 2, 2, 4] in foot with clean & dirty books — play the 2s to go out!
+    out = rig()
+    out["sides"][0]["opened"] = True
+    out["players"][0]["inFoot"] = True
+    book(out, "A")
+    book(out, "K", dirty=True)
+    tail = take(out, "4")
+    out["players"][0]["hand"] = take(out, "2", 3) + tail
+    out_cmd = bots.decide(view(out), difficulty)
+    assert out_cmd["type"] == "meld"
+    after_out_meld = engine.apply(out, 0, out_cmd)
+    assert after_out_meld["players"][0]["hand"] == tail
+    finished = engine.apply(after_out_meld, 0, bots.decide(view(after_out_meld), difficulty))
+    assert finished["phase"] == "scoring"
+
+
+def test_hard_holds_lone_red_three_early_until_approaching_foot_or_threat_rises():
+    # Opened, nobody else in foot (threat 0), 5 non-red cards (~2+ turns from foot): hold!
+    early = rig()
+    early["sides"][0]["opened"] = True
+    red = take(early, "3", 1, "hearts")
+    early["players"][0]["hand"] = red + take(early, "4") + take(early, "6") + take(early, "8") + take(early, "10") + take(early, "Q")
+    cmd_early = bots.decide(view(early), "hard")
+    assert cmd_early["type"] == "discard" and cmd_early["cardId"] not in red
+    engine.apply(early, 0, cmd_early)
+
+    # Down to 4 non-red cards (approaching foot entry): replace before melding!
+    near_foot = rig()
+    near_foot["sides"][0]["opened"] = True
+    red2 = take(near_foot, "3", 1, "hearts")
+    near_foot["players"][0]["hand"] = red2 + take(near_foot, "4") + take(near_foot, "6") + take(near_foot, "8") + take(near_foot, "10")
+    cmd_near = bots.decide(view(near_foot), "hard")
+    assert cmd_near == {"type": "red_three", "cardId": red2[0], "expose": False}
+    engine.apply(near_foot, 0, cmd_near)
+
+    # Another player reaches their foot (threat rises from 0 to 1): replace lone red!
+    threat = rig()
+    threat["sides"][0]["opened"] = True
+    threat["players"][1].update(inFoot=True, hand=take(threat, "5", 8))
+    red3 = take(threat, "3", 1, "hearts")
+    threat["players"][0]["hand"] = red3 + take(threat, "4") + take(threat, "6") + take(threat, "8") + take(threat, "10") + take(threat, "Q")
+    cmd_threat = bots.decide(view(threat), "hard")
+    assert cmd_threat == {"type": "red_three", "cardId": red3[0], "expose": False}
+    engine.apply(threat, 0, cmd_threat)
+
+
+@pytest.mark.parametrize("difficulty", bots.DIFFICULTIES)
 def test_all_levels_are_deterministic_private_and_do_not_mutate_the_view(difficulty):
     game = chosen(fresh())
     seat = game["actor"]
